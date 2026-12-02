@@ -33,8 +33,11 @@ REG_BACKOFF_TICK_SEC = 0.25   # 백오프 대기 중 만료 시각을 다시 확
 ORDER_API_IDS = frozenset({"kt10000", "kt10001", "kt10002", "kt10003"})
 # 브로커 대조 시 주문 시각 허용 범위(초): 의도 시각 -ORDER_MATCH_SKEW_SEC ~ +ORDER_MATCH_WINDOW_SEC
 ORDER_HTTP_TIMEOUT_SEC = 15
-ORDER_MATCH_SKEW_SEC = 5
-ORDER_MATCH_WINDOW_SEC = 600
+ORDER_MATCH_SKEW_SEC = 2      # 설계 계약(L5): 의도 시각 -2초 ~ +120초
+ORDER_MATCH_WINDOW_SEC = 120
+ACCOUNT_PROBE_MIN_INTERVAL_SEC = 60   # 계좌번호 조회 실패 시 재시도 최소 간격
+# 주문 구분 정확 일치 라벨 (부호·공백 제거 후 완전 일치). 정정/취소/신용 등 그 밖의 라벨은 자동 종결 금지.
+ORDER_SIDE_LABELS = {'BUY': frozenset({'매수', '현금매수'}), 'SELL': frozenset({'매도', '현금매도'})}
 
 
 def _parse_return_code(rc):
@@ -180,6 +183,7 @@ class Kiwoom:
         # 재시작 전 불확실 주문이 남아 있으면 로그로 알리고 브로커 대조를 시도 (조회 전용, 실패해도 latch 유지)
         try:
             led0 = self._get_order_ledger()
+            self._ensure_account_identity(led0)
             if led0.corrupt_reason:
                 logger.error(f"주문 원장 손상/불일치 → 모든 주문 차단: {led0.corrupt_reason}")
             elif led0.latched():
@@ -212,10 +216,44 @@ class Kiwoom:
             with lock:
                 led = getattr(self, '_order_ledger', None)
                 if led is None:
-                    identity = _ol.make_identity('mock' if getattr(self, 'mock', True) else 'real',
-                                                 getattr(self, 'appkey', ''))
-                    led = self._order_ledger = _ol.OrderLedger(identity=identity)
+                    # 원장 identity 는 모드 + 계좌(확인 시)로 결정한다. API 키는 키 교체 감지용 credential 지문으로만 쓰이며
+                    # 원장 파일을 나누지 않는다 (키 교체로 빈 원장을 열어 미종결 상태를 우회하지 못함).
+                    led = self._order_ledger = _ol.OrderLedger(
+                        mode='mock' if getattr(self, 'mock', True) else 'real',
+                        credential_secret=getattr(self, 'appkey', '') or '')
         return led
+
+    def _fetch_account_no(self):
+        """계좌번호 조회(ka00001). 확인 불가면 None (보수 경로). 계좌번호 원문은 로그/원장에 남기지 않는다.
+
+        주의: 이 환경의 docs 에는 ka00001 명세가 없어 응답 필드(acctNo)는 키움 공개 명세 기준의 가정이다 (실서버 미검증).
+        """
+        try:
+            res, _ = self._request(path="/api/dostk/acnt", api_id="ka00001", params={}, method="POST")
+        except Exception:
+            logger.warning("계좌번호 조회 실패 (보수 경로 유지)")
+            return None
+        if not isinstance(res, dict) or _parse_return_code(res.get('return_code')) != 0:
+            return None
+        raw = res.get('acctNo') or res.get('acnt_no')
+        if not isinstance(raw, str) or not raw.strip():
+            return None
+        parts = sorted({p.strip() for p in raw.replace(',', ';').split(';') if p.strip()})
+        return ';'.join(parts) or None
+
+    def _ensure_account_identity(self, ledger):
+        """원장에 계좌 identity 를 연결한다 (성공 시 캐시, 실패 시 60초 간격으로만 재시도)."""
+        if ledger.account_id is not None:
+            return
+        now = time.monotonic()
+        if now - getattr(self, '_last_account_probe_ts', float('-inf')) < ACCOUNT_PROBE_MIN_INTERVAL_SEC:
+            return
+        self._last_account_probe_ts = now
+        acct = self._fetch_account_no()
+        if acct:
+            ledger.set_account(acct)
+        else:
+            logger.warning("계좌 identity 미확인: 미종결 주문이 있는 상태에서 새 credential 의 주문은 차단됩니다")
 
     def _authenticate(self):
         """
@@ -381,6 +419,11 @@ class Kiwoom:
                 res = self.session.get(url, headers=headers, params=params, timeout=15)
             meta['status'] = res.status_code
 
+            if is_order and 300 <= res.status_code < 400:
+                # redirect 는 따라가지 않으며(allow_redirects=False) Location/body/headers 원문은 로그·반환값 어디에도 남기지 않는다.
+                logger.error(f"Order request got redirect: HTTP {res.status_code} ({api_id}); 따라가지 않음")
+                return None, {}
+
             if res.status_code == 200:
                 # 정상 응답
                 try:
@@ -389,7 +432,11 @@ class Kiwoom:
                     logger.error(f"Failed to parse JSON response from {url}")
                     return None, res.headers
             else:
-                logger.error(f"Request failed: {res.text}, {res.headers}")
+                if is_order:
+                    # 주문 응답의 body/headers(Location 등)는 원문을 남기지 않는다 (상태코드만).
+                    logger.error(f"Order request failed: HTTP {res.status_code} ({api_id})")
+                else:
+                    logger.error(f"Request failed: {res.text}, {res.headers}")
                 try:
                     res_json = res.json()
                 except Exception:
@@ -809,9 +856,17 @@ class Kiwoom:
         except (TypeError, ValueError, AttributeError):
             prior_qty = None
         ledger = self._get_order_ledger()
+        self._ensure_account_identity(ledger)
         try:
             intent_id, blocker = ledger.begin_intent(code_key, side, order_quantity, order_price,
                                                      order_classification, prior_qty, api_id)
+        except _ol.LedgerIdentityError as e:
+            logger.error(f"주문 원장 identity 차단으로 주문을 전송하지 않습니다: {e}")
+            self._alert_ledger_unavailable(str(e))
+            result.update({'error_code': 'ORDER_BLOCKED_IDENTITY',
+                           'error_message': '계좌/credential identity 를 확인할 수 없고 미종결 주문(또는 다른 원장의 미종결)이 있어 '
+                                            '주문을 전송하지 않았습니다'})
+            return result
         except _ol.LedgerWriteError as e:
             logger.error(f"주문 원장 기록/검증 실패로 주문을 전송하지 않습니다: {e}")
             self._alert_ledger_unavailable(str(e))
@@ -840,7 +895,7 @@ class Kiwoom:
 
         if state == 'CONFIRMED':
             ord_no = str(res_data['ord_no']).strip()
-            ledger.mark_confirmed(intent_id, order_no=ord_no, source='broker')
+            recorded = ledger.mark_confirmed(intent_id, order_no=ord_no, source='broker')
             logger.info(f"Order successful. Order number: {ord_no}")
             # 키를 종목코드로 사용하여 RSIStrategy 및 _handle_order_execution과 일관성 유지
             order_type_str = '매수' if order_type == 0 else '매도'
@@ -855,6 +910,14 @@ class Kiwoom:
                 '체결량': 0
             }
             result.update({'success': True, 'order_no': ord_no})
+            if not recorded:
+                # 브로커는 접수했지만 로컬 CONFIRMED 기록이 실패 → INTENT 가 latch 로 남아 해당 종목 추가 주문은 차단된다.
+                # 주문은 실제로 존재하므로 success=True 를 유지하되 별도 플래그·알림으로 구분한다.
+                logger.error(f"브로커 접수 성공(order_no={ord_no}) 이나 원장 확정 기록 실패: {code_key} {side} {order_quantity}주 "
+                             f"intent={intent_id}. 종목 latch 유지")
+                self._alert_local_confirm_failed(intent_id, code_key, side, order_quantity, ord_no)
+                result.update({'ledger_confirm_failed': True,
+                               'warning': '브로커 접수 성공, 로컬 확정 기록 실패 — 해당 종목 신규 주문 차단 유지'})
             return result
 
         if state == 'UNCERTAIN':
@@ -892,6 +955,15 @@ class Kiwoom:
         except Exception as e:
             logger.warning(f"불확실 주문 알림 전송 실패: {e}")
 
+    def _alert_local_confirm_failed(self, intent_id, code, side, qty, order_no):
+        try:
+            from util.notifier import send_telegram_message
+            send_telegram_message(
+                f"⚠️ 브로커 접수 성공·로컬 확정 기록 실패: {code} {side} {qty}주 order_no={order_no} intent={intent_id}\n"
+                f"주문은 접수되었습니다. 원장에는 미확정(INTENT)으로 남아 해당 종목 신규 주문이 차단됩니다.")
+        except Exception as e:
+            logger.warning(f"로컬 확정 실패 알림 전송 실패: {e}")
+
     def _alert_ledger_unavailable(self, detail):
         """원장 손상/기록 실패로 주문이 전부 막힌 경우 운영자 알림 (5분 쓰로틀)."""
         now = time.monotonic()
@@ -915,13 +987,13 @@ class Kiwoom:
             return None
         return int(v[:2]) * 3600 + int(v[2:4]) * 60 + int(v[4:6])
 
-    def _time_matches(self, intent_ts, order_time, order_date=None):
-        """주문 시각(HHMMSS)이 의도 시각 -SKEW ~ +WINDOW 범위인지. 시각을 알 수 없으면 False(보수적)."""
+    def _time_matches(self, intent_ts, order_time, order_date):
+        """주문 시각(HHMMSS)이 의도 시각 -SKEW ~ +WINDOW 범위인지. 날짜·시각 중 하나라도 알 수 없으면 False(자동 종결 금지)."""
         try:
             its = datetime.datetime.fromisoformat(intent_ts)
         except (TypeError, ValueError):
             return False
-        if order_date and str(order_date)[:8] != its.strftime('%Y%m%d'):
+        if not order_date or str(order_date)[:8] != its.strftime('%Y%m%d'):
             return False
         osec = self._hhmmss_to_sec(order_time)
         if osec is None:
@@ -930,42 +1002,82 @@ class Kiwoom:
         return -ORDER_MATCH_SKEW_SEC <= (osec - isec) <= ORDER_MATCH_WINDOW_SEC
 
     @staticmethod
-    def _price_matches(it, order_price=None, exec_price=None):
-        """의도 가격과 브로커 기록의 가격 일치 여부.
+    def _side_label_matches(raw_label, side):
+        """주문 구분 정확 일치: 부호(+/-)·공백 제거 후 허용 라벨과 완전 일치. 정정/취소/그 밖의 라벨은 불일치."""
+        label = str(raw_label or '').strip().lstrip('+-').replace(' ', '')
+        return label in ORDER_SIDE_LABELS.get(side, frozenset())
 
-        지정가('00'): 미체결 내역은 주문가격이 같아야 하고, 체결 내역은 체결단가가 한도 가격 이내여야 한다
-        (매수 ≤ 한도, 매도 ≥ 한도). 가격을 알 수 없으면 불일치로 본다. 시장가('03')는 가격 조건 없음.
+    @staticmethod
+    def _price_matches(it, order_price=None):
+        """의도 가격과 브로커 기록의 "원 주문가격" 일치 여부 (체결단가는 쓰지 않는다).
+
+        지정가('00'): 원 주문가격이 의도 가격과 정확히 같아야 한다. 가격 필드가 없거나 해석 불가면 불일치(자동 종결 금지).
+        시장가('03'): 가격 조건 없음.
         """
         if str(it.get('classification')) != '00':
             return True
-        limit = it.get('price')
         try:
-            limit = int(limit)
+            limit = int(it.get('price'))
         except (TypeError, ValueError):
             return False
-        if order_price is not None:
-            return int(order_price or 0) == limit
-        if exec_price is not None and int(exec_price or 0) > 0:
-            return int(exec_price) <= limit if it['side'] == 'BUY' else int(exec_price) >= limit
-        return False
+        if order_price is None or isinstance(order_price, bool):
+            return False
+        try:
+            return int(order_price) == limit and limit > 0
+        except (TypeError, ValueError):
+            return False
+
+    def _match_open_order(self, it, o, claimed, today):
+        ono = o.get('주문번호')
+        try:
+            qty_ok = int(o.get('주문수량')) == int(it['qty'])
+        except (TypeError, ValueError):
+            return False
+        return bool(ono and ono not in claimed
+                    and _ol.normalize_code(o.get('종목코드')) == it['code']
+                    and self._side_label_matches(o.get('주문구분'), it['side'])
+                    and qty_ok
+                    and self._price_matches(it, o.get('주문가격'))
+                    and self._time_matches(it['ts'], o.get('주문시간'), today))
+
+    def _match_execution(self, it, e, claimed):
+        ono = e.get('주문번호')
+        try:
+            qty_ok = int(e.get('주문수량')) == int(it['qty'])
+        except (TypeError, ValueError):
+            return False
+        return bool(ono and ono not in claimed
+                    and _ol.normalize_code(e.get('종목코드')) == it['code']
+                    and self._side_label_matches(e.get('주문구분_원문'), it['side'])
+                    and qty_ok
+                    and self._price_matches(it, e.get('주문단가'))
+                    and self._time_matches(it['ts'], e.get('주문시간'), e.get('체결일자')))
 
     def reconcile_uncertain_orders(self):
         """latch 된 주문을 브로커 주문 내역(get_order / get_executions_for_code)과 대조한다.
 
         잔고 증감은 증거로 쓰지 않는다 (수동 주문·타 주문 체결로 오확정될 수 있음).
-        CONFIRMED 전이 조건: 종목·방향·수량·가격·시각 윈도가 일치하고, 다른 intent 에 귀속되지 않은,
-        주문번호를 가진 후보가 "유일"할 것. 후보가 여럿이거나(다른 latch 된 intent 와 후보를 공유하는 경우 포함)
-        없으면 latch 를 유지한다. 조회가 불완전하면 INCONCLUSIVE.
+        자동 종결(CONFIRMED) 조건 — 모두 충족해야 한다:
+          1. 필요한 모든 증거 조회(미체결 get_order + 해당 종목·일자 체결내역)가 "완전히 성공"했을 것.
+             같은 종목의 다른 latch 건도 증거가 완전해야 한다 (유일성은 완전한 조회에서만 증명된다).
+          2. 종목·방향(정확 일치 라벨)·수량·원 주문가격(지정가)·시각 윈도(-2/+120초)가 일치하고
+             다른 intent 에 귀속되지 않은 주문번호 후보가 "유일"할 것 (다른 latch 건과 후보 공유 시 모호).
+        하나라도 불완전하면 INCONCLUSIVE, 후보 복수/공유는 AMBIGUOUS, 후보 없음은 NOT_FOUND — 모두 latch 유지.
+        현재 credential/계좌가 원장에 바인딩된 계좌와 같음을 확인할 수 없으면(키 교체 + 계좌 미확인) 대조하지 않는다.
         반환: {intent_id: 'CONFIRMED'|'NOT_FOUND'|'AMBIGUOUS'|'INCONCLUSIVE'}
         """
         ledger = self._get_order_ledger()
         if ledger.corrupt_reason:
             logger.error(f"주문 원장 손상 상태라 대조를 수행하지 않습니다: {ledger.corrupt_reason}")
             return {}
-        pending = ledger.latched()
+        pending = [it for it in ledger.latched() if it['intent_id'] != _ol.CORRUPT_BLOCKER_ID]
         outcome = {}
         if not pending:
             return outcome
+        ok, why = ledger.check_binding()
+        if not ok:
+            logger.error(f"원장 identity 를 확인할 수 없어 대조하지 않습니다(다른 계좌의 증거로 오확정 방지): {why}")
+            return {it['intent_id']: 'INCONCLUSIVE' for it in pending}
         claimed = ledger.claimed_order_nos()
         try:
             open_orders = self.get_order()
@@ -974,69 +1086,71 @@ class Kiwoom:
             logger.exception("불확실 주문 대조: get_order 실패")
             open_orders, orders_ok = [], False
 
-        # 1단계: intent 별 후보(주문번호 → source) 수집
-        cands, execs_ok_by = {}, {}
+        # 체결 내역은 (종목, 일자) 당 한 번만 조회해 같은 증거를 모든 intent 가 공유한다.
+        exec_cache = {}
+
+        def execs_for(code, ord_dt):
+            key = (code, ord_dt)
+            if key not in exec_cache:
+                status = {}
+                try:
+                    rows = self.get_executions_for_code(code, ord_dt=ord_dt, status=status) or []
+                    complete = status.get('complete') is True
+                except Exception:
+                    logger.exception("불확실 주문 대조: get_executions_for_code 실패")
+                    rows, complete = [], False
+                exec_cache[key] = (rows, complete)
+            return exec_cache[key]
+
+        today = get_korea_time().strftime('%Y%m%d')
+        cands, complete_by = {}, {}
         for it in pending:
-            iid, code, side = it['intent_id'], it['code'], it['side']
-            word = '매수' if side == 'BUY' else '매도'
-            qty = int(it['qty'])
+            iid = it['intent_id']
             found = {}
-            if orders_ok:
-                today = get_korea_time().strftime('%Y%m%d')
-                for o in open_orders or []:
-                    ono = o.get('주문번호')
-                    if (ono and ono not in claimed
-                            and _ol.normalize_code(o.get('종목코드')) == code
-                            and word in str(o.get('주문구분', ''))
-                            and int(o.get('주문수량') or 0) == qty
-                            and self._price_matches(it, order_price=o.get('주문가격'))
-                            and self._time_matches(it['ts'], o.get('주문시간'), today)):
-                        found[ono] = 'reconcile:open_order'
-            execs_ok = True
             try:
                 ord_dt = datetime.datetime.fromisoformat(it['ts']).strftime('%Y%m%d')
-                execs = self.get_executions_for_code(code, ord_dt=ord_dt) or []
-            except Exception:
-                logger.exception("불확실 주문 대조: get_executions_for_code 실패")
-                execs, execs_ok = [], False
-            for e in execs:
-                ono = e.get('주문번호')
-                if (ono and ono not in claimed
-                        and _ol.normalize_code(e.get('종목코드')) == code and e.get('구분') == word
-                        and int(e.get('주문수량') or 0) == qty
-                        and self._price_matches(it, exec_price=e.get('체결단가'))
-                        and self._time_matches(it['ts'], e.get('주문시간'), e.get('체결일자'))):
-                    found.setdefault(ono, 'reconcile:execution')
+            except (TypeError, ValueError):
+                ord_dt = None
+            if ord_dt is None:
+                rows, execs_ok = [], False
+            else:
+                rows, execs_ok = execs_for(it['code'], ord_dt)
+            complete_by[iid] = bool(orders_ok and execs_ok)
+            if orders_ok:
+                for o in open_orders or []:
+                    if self._match_open_order(it, o, claimed, today):
+                        found[o['주문번호']] = 'reconcile:open_order'
+            if execs_ok:
+                for e in rows:
+                    if self._match_execution(it, e, claimed):
+                        found.setdefault(e['주문번호'], 'reconcile:execution')
             cands[iid] = found
-            execs_ok_by[iid] = execs_ok
 
-        # 2단계: 유일 후보만 확정. 같은 주문번호를 둘 이상의 intent 가 후보로 삼으면 모두 모호.
         share = {}
-        for iid, found in cands.items():
+        for found in cands.values():
             for ono in found:
                 share[ono] = share.get(ono, 0) + 1
         for it in pending:
             iid, code, side, qty = it['intent_id'], it['code'], it['side'], int(it['qty'])
-            if iid == _ol.CORRUPT_BLOCKER_ID:
-                outcome[iid] = 'INCONCLUSIVE'
-                continue
+            peers_complete = all(complete_by[p['intent_id']] for p in pending if p['code'] == code)
             found = cands[iid]
-            if len(found) == 1 and share[next(iter(found))] == 1:
+            if not complete_by[iid] or not peers_complete:
+                outcome[iid] = 'INCONCLUSIVE'   # 증거 조회가 불완전: 유일성 미증명 → latch 유지
+                logger.warning(f"불확실 주문 대조: 증거 조회 불완전 → latch 유지 intent={iid}")
+            elif len(found) == 1 and share[next(iter(found))] == 1:
                 ono, src = next(iter(found.items()))
                 if ledger.mark_confirmed(iid, order_no=ono, source=src):
                     claimed.add(ono)
                     outcome[iid] = 'CONFIRMED'
-                    logger.warning(f"불확실 주문 대조 일치(유일 후보) → CONFIRMED, latch 해제: {code} {side} {qty}주 "
+                    logger.warning(f"불확실 주문 대조 일치(완전한 증거·유일 후보) → CONFIRMED, latch 해제: {code} {side} {qty}주 "
                                    f"intent={iid} order_no={ono} via {src}")
                 else:
                     outcome[iid] = 'INCONCLUSIVE'
             elif found:
                 outcome[iid] = 'AMBIGUOUS'      # latch 유지
                 logger.error(f"불확실 주문 대조: 복수/공유 후보 {sorted(found)} → latch 유지 intent={iid}")
-            elif orders_ok and execs_ok_by[iid]:
-                outcome[iid] = 'NOT_FOUND'      # latch 유지 (자동 해제 금지)
             else:
-                outcome[iid] = 'INCONCLUSIVE'
+                outcome[iid] = 'NOT_FOUND'      # latch 유지 (자동 해제 금지)
         return outcome
 
     def get_order(self, cont_yn='N', max_loops=200, max_retries=3, retry_delay=0.5):
@@ -1233,7 +1347,7 @@ class Kiwoom:
         return self.balance
 
     def get_executions_for_code(self, code, ord_dt=None, qry_tp='4', stk_bond_tp='1', sell_tp='0', dmst_stex_tp='%',
-                                max_loops=200, max_retries=3, retry_delay=0.5):
+                                max_loops=200, max_retries=3, retry_delay=0.5, status=None):
         """
         계좌별 주문/체결 이력(kt00007)을 조회하여 표준화된 체결 항목 리스트를 반환합니다.
 
@@ -1250,6 +1364,10 @@ class Kiwoom:
                 '체결시간': '093045',
                 '체결일자': '20260512'  # 가능하면 YYYYMMDD
             }
+
+        status: dict 를 주면 조회 완전성을 알려준다. 모든 페이지를 실패 없이 끝까지 읽은 경우에만
+        status['complete'] = True (페이지 실패·재시도 소진·연속조회 상한 도달이면 False). 반환 리스트는 기존과 동일.
+        행에는 정확 일치 판정용 '주문구분_원문'(io_tp_nm 원문)과 '주문단가'(ord_uv, 없으면 None)가 추가된다.
 
         주의: 응답 필드 이름은 API 버전에 따라 다를 수 있으므로 가능한 여러 키를 시도하여 추출합니다.
         """
@@ -1272,6 +1390,8 @@ class Kiwoom:
         cont_yn = 'N'
         first = True
         loop_count = 0
+        if status is not None:
+            status['complete'] = False
 
         def _to_int(v):
             try:
@@ -1309,6 +1429,8 @@ class Kiwoom:
 
             if not page_res or not isinstance(page_res, dict) or "acnt_ord_cntr_prps_dtl" not in page_res:
                 logger.warning("Stopping retrieval of executions due to page request failure or empty response.")
+                if status is not None:
+                    status['complete'] = False
                 break
 
             for item in page_res.get("acnt_ord_cntr_prps_dtl", []):
@@ -1324,6 +1446,13 @@ class Kiwoom:
                     io_tp = '매도'
                 else:
                     io_tp = io_raw
+                ord_uv_raw = item.get('ord_uv', None)
+                if ord_uv_raw is None:
+                    ord_uv_raw = item.get('ordUv', None)
+                try:
+                    ord_uv = int(str(ord_uv_raw).replace('+', '').replace('-', '').strip())
+                except (TypeError, ValueError):
+                    ord_uv = None    # 주문단가 필드 없음/해석 불가 → 지정가 자동 종결 불가
                 ord_qty = _to_int(item.get('ord_qty', '') or item.get('ordQty', '0'))
                 cntr_qty = _to_int(item.get('cntr_qty', '') or item.get('cntrQty', '0'))
                 cntr_uv = _to_int(item.get('cntr_uv', '') or item.get('cntrUv', '0'))
@@ -1343,6 +1472,8 @@ class Kiwoom:
                     '종목코드': stk_cd,
                     '종목명': stk_nm.strip() if isinstance(stk_nm, str) else stk_nm,
                     '구분': io_tp,
+                    '주문구분_원문': io_raw,
+                    '주문단가': ord_uv,
                     '주문수량': ord_qty,
                     '체결수량': cntr_qty,
                     '체결단가': cntr_uv,
@@ -1356,10 +1487,14 @@ class Kiwoom:
                 cont_yn = page_headers.get('cont-yn', cont_yn)
                 next_key = page_headers.get('next-key', '')
             if not first and cont_yn != 'Y':
+                if status is not None:
+                    status['complete'] = True      # 마지막 페이지(연속조회 없음)까지 정상 수신
                 break
             loop_count += 1
             if loop_count >= max_loops:
                 logger.info(f"Loop limit ({max_loops}) reached for kt00007, breaking")
+                if status is not None:
+                    status['complete'] = False     # 남은 페이지가 있을 수 있음
                 break
             first = False
             if cont_yn == 'Y':
