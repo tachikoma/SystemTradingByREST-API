@@ -26,6 +26,14 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CODE = '000000'   # 합성 종목코드
 
 
+@pytest.fixture(autouse=True)
+def _attribution_proven_for_matcher_tests(request, monkeypatch):
+    """기존 matcher(후보 필터/유일성/증거 완전성) 단위 테스트는 '귀속 증거가 검증됐다'는 가정(스위치 ON)에서만 의미가 있다.
+    프로덕션 기본값은 OFF 이며, OFF 동작은 `attribution_default_off` 마커 테스트에서 검증한다."""
+    if request.node.get_closest_marker('attribution_default_off') is None:
+        monkeypatch.setattr(kiwoom_module, 'ORDER_AUTO_RECONCILE_ENABLED', True)
+
+
 # ----------------------------------------------------------------- mock server
 class MockBroker:
     """모드별로 응답을 바꾸는 로컬 주문 서버. 주문 경로(/api/dostk/ordr) 수신 횟수를 센다."""
@@ -1526,3 +1534,145 @@ def test_e2e_disk_full_after_bind_is_rolled_back_and_sends_nothing(tmp_path, bro
     monkeypatch.setattr(os, 'write', real_write)
     assert broker.order_hits == 0
     assert buy(c)['success'] is True                                         # 일시 장애 후 복구 시 정상 (부분 기록 없음)
+
+
+# =============================================================== F14 3차 delta
+# P1-1: 귀속 미증명 → 자동 종결 금지 (프로덕션 기본값 = 스위치 OFF)
+@pytest.mark.attribution_default_off
+def test_default_switch_is_off():
+    assert kiwoom_module.ORDER_AUTO_RECONCILE_ENABLED is False
+
+
+@pytest.mark.attribution_default_off
+def test_manual_order_with_identical_conditions_does_not_close_latch(tmp_path, broker):
+    """봇 주문이 UNCERTAIN 으로 남은 뒤, 같은 조건의 수동 주문 1건(미체결·체결 양쪽)이 보여도 자동 종결 0건, latch 유지."""
+    c = make_client(tmp_path, broker.port)
+    it = latch_one(c, broker)
+    stub_queries(c, orders=[oo()], execs=[ex()])      # 종목·방향·수량·가격·시각이 모두 같은 단일 후보
+    assert c.reconcile_uncertain_orders() == {it['intent_id']: 'ATTRIBUTION_UNPROVEN'}
+    assert [i['intent_id'] for i in c.get_uncertain_orders()] == [it['intent_id']]
+    assert ledger_lines(tmp_path)[-1]['event'] == 'UNCERTAIN'
+    hits = broker.order_hits
+    for _ in range(3):
+        assert buy(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
+    assert broker.order_hits == hits                    # HTTP 전송 0건
+
+
+@pytest.mark.attribution_default_off
+def test_reconcile_default_off_sends_no_http_queries(tmp_path, broker):
+    c = make_client(tmp_path, broker.port)
+    latch_one(c, broker)
+    def boom(*a, **k):
+        raise AssertionError('귀속 미증명 상태에서 증거 조회를 하면 안 된다')
+    c.get_order = boom
+    c.get_executions_for_code = boom
+    other = broker.other_hits
+    assert list(c.reconcile_uncertain_orders().values()) == ['ATTRIBUTION_UNPROVEN']
+    assert broker.other_hits == other
+
+
+@pytest.mark.attribution_default_off
+def test_restart_with_default_off_keeps_latch(tmp_path, broker):
+    c1 = make_client(tmp_path, broker.port)
+    latch_one(c1, broker)
+    c2 = make_client(tmp_path, broker.port, ledger=ol.OrderLedger(tmp_path))
+    stub_queries(c2, orders=[oo()])
+    c2.reconcile_uncertain_orders()
+    hits = broker.order_hits
+    assert buy(c2)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN' and broker.order_hits == hits
+
+
+# P1-2: 거래일 증거 — 요청 필터(ord_dt)를 응답 증거로 쓰지 않는다
+def test_execution_without_response_date_never_gets_request_filter_date(tmp_path):
+    c = make_client(tmp_path, 1)
+    row = {'ord_no': '1', 'stk_cd': CODE, 'io_tp_nm': '+매수', 'ord_qty': '10', 'ord_uv': '1000', 'cntr_qty': '10',
+           'cntr_uv': '1000', 'ord_tm': '090000'}
+    c._request = lambda *a, **k: ({'acnt_ord_cntr_prps_dtl': [row]}, {'cont-yn': 'N'})
+    st = {}
+    rows = c.get_executions_for_code(CODE, ord_dt='20261202', status=st, retry_delay=0)
+    assert rows and rows[0]['체결일자'] is None
+    row2 = dict(row, ord_dt='20261201')
+    c._request = lambda *a, **k: ({'acnt_ord_cntr_prps_dtl': [row2]}, {'cont-yn': 'N'})
+    assert c.get_executions_for_code(CODE, ord_dt='20261202', retry_delay=0)[0]['체결일자'] == '20261201'
+
+
+def test_past_trading_day_order_never_confirms_even_with_switch_on(tmp_path, broker):
+    """스위치가 켜져 있어도: 응답 일자가 과거거나 없으면 같은 조건 체결 행으로 확정하지 않는다."""
+    c = make_client(tmp_path, broker.port)
+    it = latch_one(c, broker)
+    past = (get_korea_time() - datetime.timedelta(days=3)).strftime('%Y%m%d')
+    stub_queries(c, execs=[ex(체결일자=past)])
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'NOT_FOUND'
+    stub_queries(c, execs=[ex(체결일자=None)])
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'NOT_FOUND'
+    assert c.get_uncertain_orders()
+
+
+# P1-2: 계좌 identity — ka00001 응답 필수 증거 누락/불일치 → 차단
+@pytest.mark.parametrize('resp', [
+    None, {'return_code': 0}, {'return_code': 0, 'acctNo': ''}, {'return_code': 0, 'acctNo': 123},
+    {'return_code': 1, 'acctNo': 'A1'}, {'acctNo': 'A1'}, {'return_code': 0, 'acctNo': ' ; '},
+])
+def test_account_probe_missing_or_malformed_evidence_yields_no_identity(tmp_path, resp):
+    c = make_client(tmp_path, 1)
+    c._request = lambda *a, **k: (resp, {})
+    assert c._fetch_account_no() is None
+
+
+def _latched_with_account(tmp_path, broker, acct='ACCT-1'):
+    c1 = mk(tmp_path, broker.port, 'KEY-1', acct)
+    broker.mode = 'timeout'
+    assert buy(c1)['error_code'] == 'ORDER_UNCERTAIN'
+    broker.mode = 'ok'
+
+
+@pytest.mark.parametrize('acct', ['ACCT-2', None])
+def test_account_mismatch_or_missing_evidence_blocks_orders(tmp_path, broker, acct):
+    _latched_with_account(tmp_path, broker)
+    c2 = mk(tmp_path, broker.port, 'KEY-2', acct)
+    hits = broker.order_hits
+    for code in (CODE, '111111'):
+        assert buy(c2, code=code)['success'] is False
+    assert broker.order_hits == hits                      # HTTP 전송 0건
+
+
+# P2: salt 권한 0600 강제
+@pytest.mark.parametrize('mode', [0o640, 0o604, 0o644, 0o660, 0o666, 0o400, 0o700, 0o601])
+def test_host_salt_requires_exactly_0600(tmp_path, mode):
+    host_salt.get_salt(tmp_path, ledger_exists=False)
+    os.chmod(tmp_path / '.host_salt', mode)
+    with pytest.raises(host_salt.HostSaltError):
+        host_salt.get_salt(tmp_path, ledger_exists=True)
+    assert ol.OrderLedger(tmp_path, mode='mock').corrupt_reason
+
+
+def test_host_salt_created_0600_even_with_restrictive_umask(tmp_path):
+    old = os.umask(0o277)
+    try:
+        host_salt.get_salt(tmp_path, ledger_exists=False)
+    finally:
+        os.umask(old)
+    assert oct(os.stat(tmp_path / '.host_salt').st_mode & 0o777) == '0o600'
+    host_salt.get_salt(tmp_path, ledger_exists=True)
+
+
+# P2: CONFIRMED 전이 ↔ 반환·알림 정합성
+def test_order_state_matches_ledger_record(tmp_path, broker):
+    c = make_client(tmp_path, broker.port)
+    r = buy(c)
+    assert r['success'] and r['order_state'] == 'CONFIRMED'
+    assert ledger_lines(tmp_path)[-1]['event'] == 'CONFIRMED'
+
+
+def test_accepted_but_unrecorded_is_distinguished_from_confirmed(tmp_path, broker, monkeypatch, _no_telegram):
+    c = make_client(tmp_path, broker.port)
+    led = c._order_ledger
+    real = led._append_locked
+    def flaky(recs):
+        if any(r.get('event') == 'CONFIRMED' for r in recs):
+            raise ol.LedgerWriteError('disk full')
+        return real(recs)
+    monkeypatch.setattr(led, '_append_locked', flaky)
+    r = buy(c)
+    assert r['success'] is True and r['order_state'] == 'ACCEPTED_UNRECORDED' and r['ledger_confirm_failed'] is True
+    assert ledger_lines(tmp_path)[-1]['event'] == 'INTENT'

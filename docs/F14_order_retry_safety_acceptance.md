@@ -51,11 +51,33 @@
 | 복수 후보 | 후보 복수/공유 = AMBIGUOUS | `test_reconcile_multiple_candidates_keeps_latch`, `test_reconcile_candidate_shared_by_two_intents_is_ambiguous` |
 
 ## E. 알려진 한계 (잔여 리스크)
-1. **계좌번호 조회 API(`ka00001`) 응답 필드(`acctNo`)는 가정이다.** 이 저장소의 docs 에 명세가 없고 실서버로 검증하지 않았다. 조회가 안 되면
-   보수 경로(키 교체 + 미종결 시 전체 차단)로 동작하므로 안전 방향으로 실패하지만, 키 교체 후 미종결이 있으면 계좌를 확인할 수 있을 때까지 주문이 막힌다.
-2. **수동 주문이 봇 주문과 모든 비교 필드(종목·구분·수량·원 주문가격·-2/+120초 창)가 같고 후보가 그 하나뿐이면 구분할 수 없다.** 채널 구분(`comm_ord_tp` 통신구분)
-   같은 추가 증거는 값 목록이 확인되지 않아 사용하지 않았다.
-3. 체결내역(kt00007) 응답에 주문일자 필드가 없어, 체결일자는 요청한 `ord_dt` 필터를 신뢰한다.
+1. **계좌번호 조회 API(`ka00001`) 응답(`acctNo`)은 공식 근거·실측 fixture 가 없는 미검증 가정이다 (3차 delta 에서 확인: `docs/kiwoom_api/` 에 명세 없음).**
+   이 값은 원장 바인딩의 *차단* 판단에만 쓰며, 실제 거래 계좌 동일성·주문 귀속의 증거로 쓰지 않는다. 조회 실패·필드 누락·형식 불량이면 계좌 미확인으로 처리해 주문을 차단한다.
+2. **주문 귀속 증거가 없어 자동 대조 종결을 기본 비활성화했다 (`ORDER_AUTO_RECONCILE_ENABLED=False`).** 수동 주문과 봇 주문은 필드(종목·구분·수량·가격·시각)로 구분할 수 없다.
+   `comm_ord_tp`(통신구분) 등은 값 의미가 검증되지 않았다.
+3. 체결내역(kt00007) 공식 응답에는 주문/체결일자 필드가 없다. 3차 delta 부터 요청 `ord_dt` 필터 값을 체결일자로 대입하지 않는다 (응답 일자가 없으면 None → 매칭 불가).
 4. 꼬리 절단과 원장+salt 디렉터리 전체 롤백은 탐지하지 못한다 (테스트로 한계를 명시).
 5. 구 v1 원장이 미종결 상태로 남아 있으면 새 원장 주문은 계속 차단된다. 해제 경로가 없으므로 구 원장을 처리하는 절차는 별도 합의가 필요하다.
 6. 기존 `get_executions_for_code` 의 페이징 루프는 첫 페이지 뒤 항상 한 번 더 조회하는 기존 동작이 있다 (중복 행은 주문번호로 합쳐짐). 동작은 바꾸지 않았다.
+
+## F. 3차 delta (2026-12-02)
+| 기준 | 구현 | 테스트 |
+|---|---|---|
+| **P1-1** 귀속 미증명 자동 종결 금지 | `ORDER_AUTO_RECONCILE_ENABLED=False` 기본값: `reconcile_uncertain_orders` 는 HTTP 조회·`mark_confirmed` 없이 `ATTRIBUTION_UNPROVEN` 반환, latch 유지. True 로 바꾸려면 검증된 귀속 증거(client-order-id 등) 확보 후 별도 변경 필요 | `test_manual_order_with_identical_conditions_does_not_close_latch`, `test_reconcile_default_off_sends_no_http_queries`, `test_restart_with_default_off_keeps_latch`, `test_default_switch_is_off` |
+| **P1-2** 거래일 증거 | 요청 `ord_dt` fallback 제거. 응답에 일자 없음/과거 → 일치 불가 | `test_execution_without_response_date_never_gets_request_filter_date`, `test_past_trading_day_order_never_confirms_even_with_switch_on` |
+| **P1-2** 계좌 증거 | 필수 필드 누락/형식 불량 → 계좌 미확인, 불일치/미확인 + 미종결 → 주문 차단 (HTTP 0건) | `test_account_probe_missing_or_malformed_evidence_yields_no_identity[*]`, `test_account_mismatch_or_missing_evidence_blocks_orders[*]` |
+| **P2** salt 0600 | 정확히 0600 아니면 HostSaltError(읽기 허용 포함), 생성 시 `fchmod 0600` (umask 무관) | `test_host_salt_requires_exactly_0600[*]`, `test_host_salt_created_0600_even_with_restrictive_umask` |
+| **P2** 확정/보고 정합성 | 반환 `order_state`: `CONFIRMED`(원장 기록 완료) / `ACCEPTED_UNRECORDED`(접수됐으나 원장 기록 실패, latch 유지, 별도 알림). 성공 로그는 기록 성공 시에만 | `test_order_state_matches_ledger_record`, `test_accepted_but_unrecorded_is_distinguished_from_confirmed` |
+
+기존 matcher 단위 테스트는 "귀속이 증명됐다고 가정(스위치 ON)"하는 fixture 하에서 필터 로직만 검증한다. 프로덕션 기본(OFF) 동작은 `attribution_default_off` 마커 테스트가 검증한다.
+
+## G. 운영 runbook — 원장 변조·롤백·자동 해제 불가 상태
+**탐지 한계.** 원장은 레코드별 `seq`+HMAC 체인으로 내용 변조·중간 삭제·재배열을 탐지한다. 그러나 (a) **꼬리 절단**(마지막 N개 레코드 제거)과
+(b) **원장+`.host_salt` 디렉터리를 이전 시점 그대로 통째로 되돌리는 롤백**은 구조상 탐지하지 못한다. 이 경우 원장은 "미종결 주문이 없던 과거"로 보이므로 이중 주문이 가능하다.
+
+**복구/의심 시 절차 (주문 차단 우선)**
+1. 백업 복원·디스크 장애·VM 스냅샷 복구·원장 디렉터리 수동 조작이 있었다면 **봇을 즉시 중지하고 주문 기능을 차단한 채** 시작하지 않는다 (복원 직후 자동 기동 금지).
+2. 브로커 HTS/MTS 의 당일·최근 주문/체결 내역과 잔고를 사람이 직접 확인해, 원장에 없는 주문이 있는지 판단한다 (시스템은 귀속을 자동 판정하지 않는다).
+3. 확인이 끝나기 전에는 `order_intents.*.jsonl`, `.host_salt` 를 삭제·교체·재생성하지 않는다 (재생성은 미종결 우회). 복원이 필요하면 파일을 보존(복사)한 뒤 별도 승인 절차로 진행한다.
+4. 미종결(UNCERTAIN/INTENT) latch 는 자동·수동 해제 기능이 없다 (운영자 해제 API 는 권한 계약 확정 전까지 도입하지 않음). 해제 방법은 후속 변경으로 정의한다.
+5. 주문 재개는 위 확인 결과를 기록한 뒤 승인자가 결정한다. 복구 직후 첫 거래일은 소액·모의 모드로 선검증한다.

@@ -35,6 +35,11 @@ ORDER_API_IDS = frozenset({"kt10000", "kt10001", "kt10002", "kt10003"})
 ORDER_HTTP_TIMEOUT_SEC = 15
 ORDER_MATCH_SKEW_SEC = 2      # 설계 계약(L5): 의도 시각 -2초 ~ +120초
 ORDER_MATCH_WINDOW_SEC = 120
+# 주문 귀속(attribution) 자동 대조 종결 스위치. 기본 False (fail-closed).
+# 키움 REST 주문 응답/조회에는 봇이 낸 주문임을 증명하는 client-order-id·채널 증거가 검증된 형태로 없다
+# (kt00007 comm_ord_tp 는 의미 미검증). 종목·수량·가격·시각이 같은 후보 1건은 수동 주문일 수 있으므로
+# 이 값을 True 로 바꾸는 것은 '검증된 귀속 증거'가 확보된 뒤 별도 변경으로만 허용한다.
+ORDER_AUTO_RECONCILE_ENABLED = False
 ACCOUNT_PROBE_MIN_INTERVAL_SEC = 60   # 계좌번호 조회 실패 시 재시도 최소 간격
 # 주문 구분 정확 일치 라벨 (부호·공백 제거 후 완전 일치). 정정/취소/신용 등 그 밖의 라벨은 자동 종결 금지.
 ORDER_SIDE_LABELS = {'BUY': frozenset({'매수', '현금매수'}), 'SELL': frozenset({'매도', '현금매도'})}
@@ -226,7 +231,8 @@ class Kiwoom:
     def _fetch_account_no(self):
         """계좌번호 조회(ka00001). 확인 불가면 None (보수 경로). 계좌번호 원문은 로그/원장에 남기지 않는다.
 
-        주의: 이 환경의 docs 에는 ka00001 명세가 없어 응답 필드(acctNo)는 키움 공개 명세 기준의 가정이다 (실서버 미검증).
+        주의: repo docs 에 ka00001 명세·실측 fixture 가 없다. acctNo 는 미검증 가정이므로 이 값은 원장 바인딩 '차단' 판단에만
+        쓰고, 주문 귀속·실제 거래 계좌 동일성의 증거로 쓰지 않는다 (복수 계좌 목록 동일성 ≠ 거래 계좌 동일성).
         """
         try:
             res, _ = self._request(path="/api/dostk/acnt", api_id="ka00001", params={}, method="POST")
@@ -896,7 +902,8 @@ class Kiwoom:
         if state == 'CONFIRMED':
             ord_no = str(res_data['ord_no']).strip()
             recorded = ledger.mark_confirmed(intent_id, order_no=ord_no, source='broker')
-            logger.info(f"Order successful. Order number: {ord_no}")
+            if recorded:
+                logger.info(f"Order successful. Order number: {ord_no}")
             # 키를 종목코드로 사용하여 RSIStrategy 및 _handle_order_execution과 일관성 유지
             order_type_str = '매수' if order_type == 0 else '매도'
             self.order[code] = {
@@ -909,7 +916,10 @@ class Kiwoom:
                 '미체결수량': order_quantity,  # 초기에는 전량 미체결
                 '체결량': 0
             }
-            result.update({'success': True, 'order_no': ord_no})
+            # order_state: 'CONFIRMED' = 브로커 접수 + 원장 확정 기록 완료.
+            #              'ACCEPTED_UNRECORDED' = 브로커 접수는 됐으나 원장 확정 기록 실패 (INTENT latch 유지).
+            result.update({'success': True, 'order_no': ord_no,
+                           'order_state': 'CONFIRMED' if recorded else 'ACCEPTED_UNRECORDED'})
             if not recorded:
                 # 브로커는 접수했지만 로컬 CONFIRMED 기록이 실패 → INTENT 가 latch 로 남아 해당 종목 추가 주문은 차단된다.
                 # 주문은 실제로 존재하므로 success=True 를 유지하되 별도 플래그·알림으로 구분한다.
@@ -951,7 +961,7 @@ class Kiwoom:
             send_telegram_message(
                 f"⚠️ 주문 결과 불확실: {code} {side} {qty}주 ({reason})\n"
                 f"해당 종목 신규 주문 차단됨. intent={intent_id}\n"
-                f"브로커 주문 내역에서 유일·명확한 증거가 확인될 때까지 해제되지 않습니다 (수동 해제 경로 없음).")
+                f"주문 귀속 증거가 없어 자동 해제되지 않습니다. HTS/MTS 에서 직접 확인하고 docs/F14 의 절차를 따르세요.")
         except Exception as e:
             logger.warning(f"불확실 주문 알림 전송 실패: {e}")
 
@@ -1067,6 +1077,13 @@ class Kiwoom:
         반환: {intent_id: 'CONFIRMED'|'NOT_FOUND'|'AMBIGUOUS'|'INCONCLUSIVE'}
         """
         ledger = self._get_order_ledger()
+        if not ORDER_AUTO_RECONCILE_ENABLED:
+            # 귀속 미증명: HTTP 조회·자동 CONFIRMED·latch 해제를 모두 하지 않는다.
+            pend = [it for it in ledger.latched() if it['intent_id'] != _ol.CORRUPT_BLOCKER_ID]
+            if pend:
+                logger.error("주문 귀속을 증명할 브로커 증거가 없어 자동 대조 종결이 비활성입니다. "
+                             f"latch 유지 {len(pend)}건 (운영 절차: docs/F14_order_retry_safety_acceptance.md)")
+            return {it['intent_id']: 'ATTRIBUTION_UNPROVEN' for it in pend}
         if ledger.corrupt_reason:
             logger.error(f"주문 원장 손상 상태라 대조를 수행하지 않습니다: {ledger.corrupt_reason}")
             return {}
@@ -1460,12 +1477,10 @@ class Kiwoom:
                 cntr_tm = item.get('cntr_tm', '') or item.get('cntrTm', '')
                 # 날짜 필드: ord_dt 또는 cntr_dt 등 가능
                 # 날짜 정보는 응답에 없을 수 있으므로 여러 필드를 시도
+                # 공식 명세(kt00007)의 응답 항목에는 주문/체결일자 필드가 없다. 응답에 일자가 없으면 None 으로 둔다.
+                # 요청 필터(ord_dt) 값은 응답 증거가 아니므로 체결일자로 대입하지 않는다 (과거 주문 오확정 방지).
                 dt = item.get('ord_dt') or item.get('ordDt') or item.get('cntr_dt') or item.get('cntrDt') or None
-                if isinstance(dt, str) and len(dt) >= 8:
-                    dt_norm = dt[:8]
-                else:
-                    # 요청 파라미터로 ord_dt를 전달했다면 그 값을 체결일자로 사용
-                    dt_norm = params.get('ord_dt') if params.get('ord_dt') else None
+                dt_norm = dt[:8] if isinstance(dt, str) and len(dt) >= 8 and dt[:8].isdigit() else None
 
                 results.append({
                     '주문번호': ord_no.strip() if isinstance(ord_no, str) else ord_no,
