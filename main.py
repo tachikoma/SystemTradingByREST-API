@@ -108,7 +108,7 @@ if __name__ == '__main__':
         # 민감 변경: 자동 적용 대신 승인 요청을 생성하고 텔레그램으로 승인/거부를 받습니다.
         try:
             from util.env_approver import EnvApprover
-            approver = EnvApprover(apply_callback=getattr(rsi_strategy, 'apply_sensitive_updates', None))
+            approver = EnvApprover(apply_callback=getattr(rsi_strategy, 'apply_sensitive_updates', None), dotenv_path=str(env_path))
             approver.start()
             shutdown.register_cleanup(lambda: approver.stop())
         except Exception:
