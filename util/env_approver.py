@@ -45,12 +45,15 @@ class EnvApprover(threading.Thread):
                  approver_chat_id: Optional[str] = None,
                  approvals_dir: Optional[str] = None,
                  poll_interval: float = 5.0,
-                 apply_callback: Optional[Callable[[Dict[str, Any]], None]] = None):
+                 apply_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
+                 clear_uncertain_callback: Optional[Callable[[str, str], Any]] = None):
         super().__init__(daemon=True)
         self.bot_token = bot_token or os.environ.get('TELEGRAM_BOT_TOKEN')
         self.approver_chat_id = str(approver_chat_id or os.environ.get('TELEGRAM_APPROVER_CHAT_ID') or os.environ.get('TELEGRAM_CHAT_ID') or '')
         self.poll_interval = float(os.environ.get('ENV_APPROVER_POLL_INTERVAL', poll_interval))
         self.apply_callback = apply_callback
+        # (intent_id, by) -> (ok: bool, message: str). 불확실 주문 latch 수동 해제용
+        self.clear_uncertain_callback = clear_uncertain_callback
         self.approvals_dir = Path(approvals_dir) if approvals_dir else _default_approvals_dir()
         self._stop_event = threading.Event()
         self._last_update_id: Optional[int] = None
@@ -153,6 +156,31 @@ class EnvApprover(threading.Thread):
             logger.exception('Failed to fetch telegram updates')
             return []
 
+    def _handle_clear_uncertain(self, parts, chat_id, msg):
+        """/clear_uncertain <intent_id>: 불확실 주문 latch 수동 해제.
+
+        주문 안전과 직결되므로 fail-closed: 승인자 chat id 가 설정되어 있고 일치해야 하며,
+        발신자(from.id)도 확인 가능하면 승인자와 일치해야 한다.
+        """
+        approver = self.approver_chat_id
+        sender = str((msg.get('from') or {}).get('id', ''))
+        if not approver or chat_id != approver or (sender and sender != approver):
+            logger.warning('/clear_uncertain 거부: 승인된 chat 이 아님 (chat=%s)', chat_id)
+            return
+        if len(parts) != 2:
+            send_telegram_message('사용법: /clear_uncertain <intent_id>')
+            return
+        if not self.clear_uncertain_callback:
+            send_telegram_message('불확실 주문 해제 기능이 구성되지 않았습니다.')
+            return
+        try:
+            ok, message = self.clear_uncertain_callback(parts[1].strip(), chat_id)
+        except Exception:
+            logger.exception('clear_uncertain 처리 실패')
+            send_telegram_message('불확실 주문 해제 처리 중 오류가 발생했습니다.')
+            return
+        send_telegram_message(('✅ ' if ok else '❌ ') + str(message))
+
     def _handle_update(self, update: Dict[str, Any]):
         msg = update.get('message') or update.get('edited_message')
         if not msg:
@@ -166,7 +194,10 @@ class EnvApprover(threading.Thread):
         if not text:
             return
         parts = text.split()
-        cmd = parts[0].lower()
+        cmd = parts[0].lower().split('@')[0]
+        if cmd == '/clear_uncertain':
+            self._handle_clear_uncertain(parts, chat_id, msg)
+            return
         if cmd not in ('/approve', '/reject') or len(parts) < 2:
             return
         rid = parts[1].strip()
