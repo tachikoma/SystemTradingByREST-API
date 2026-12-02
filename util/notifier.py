@@ -37,7 +37,7 @@ def notify_on_exception(fallback_return=None, rethrow=False, throttle_seconds: i
                     send_telegram_traceback(masked)
                     _notify_last_sent[key] = now
                 except Exception as send_err:
-                    logger.warning("텔레그램 예외 알림 전송 실패 (%s): %s", key, send_err)
+                    logger.warning("텔레그램 예외 알림 전송 실패 (%s): %s", key, _safe_err(send_err))
             else:
                 logger.debug("예외 알림 스로틀링: %s (%.1fs 남음)", key, throttle_seconds - (now - last))
             logger.exception("Exception in %s: %s", key, masked)
@@ -86,7 +86,7 @@ def notify_on_exception(fallback_return=None, rethrow=False, throttle_seconds: i
                                 send_telegram_traceback(masked)
                                 _notify_last_sent[key] = now
                             except Exception as send_err:
-                                logger.warning("텔레그램 예외 알림 전송 실패 (%s): %s", key, send_err)
+                                logger.warning("텔레그램 예외 알림 전송 실패 (%s): %s", key, _safe_err(send_err))
                         else:
                             logger.debug("예외 알림 스로틀링: %s (%.1fs 남음)", key, throttle_seconds - (now - last))
                         logger.exception("Exception in %s: %s", key, masked)
@@ -176,20 +176,20 @@ def send_telegram_message(message: str, bot_token: str = None, chat_id: str = No
                     logger.debug("텔레그램 메시지 전송 성공")
                 return True
             else:
-                logger.error(f"텔레그램 메시지 전송 실패: {result}")
+                logger.error("텔레그램 메시지 전송 실패: ok=false")
                 return False
         else:
-            logger.error(f"텔레그램 API 응답 오류: {response.status_code} - {response.text}")
+            logger.error("텔레그램 API 응답 오류: status=%s", response.status_code)
             return False
             
     except requests.exceptions.Timeout:
         logger.error("텔레그램 메시지 전송 타임아웃")
         return False
     except requests.exceptions.RequestException as e:
-        logger.error(f"텔레그램 메시지 전송 네트워크 오류: {e}")
+        logger.error("텔레그램 메시지 전송 네트워크 오류: %s", type(e).__name__)
         return False
     except Exception as e:
-        logger.exception(f"텔레그램 메시지 전송 중 예외 발생: {e}")
+        logger.error("텔레그램 메시지 전송 중 예외 발생: %s", type(e).__name__)
         return False
 
 
@@ -256,16 +256,16 @@ def send_telegram_traceback(trace_text: str, bot_token: str = None, chat_id: str
                 logger.debug('텔레그램에 트레이스백 파일 전송 성공')
                 return True
             else:
-                logger.error(f"텔레그램 트레이스백 전송 실패: {result}")
+                logger.error("텔레그램 트레이스백 전송 실패: ok=false")
                 return False
         else:
-            logger.error(f"텔레그램 sendDocument 응답 오류: {resp.status_code} - {resp.text}")
+            logger.error("텔레그램 sendDocument 응답 오류: status=%s", resp.status_code)
             return False
     except requests.exceptions.RequestException as e:
-        logger.error(f"텔레그램 트레이스백 전송 네트워크 오류: {e}")
+        logger.error("텔레그램 트레이스백 전송 네트워크 오류: %s", type(e).__name__)
         return False
     except Exception as e:
-        logger.exception(f"트레이스백 전송 중 예외 발생: {e}")
+        logger.error("트레이스백 전송 중 예외 발생: %s", type(e).__name__)
         return False
     finally:
         if tmp is not None:
@@ -273,6 +273,21 @@ def send_telegram_traceback(trace_text: str, bot_token: str = None, chat_id: str
                 os.remove(tmp.name)
             except Exception:
                 pass
+
+
+def _safe_err(obj, *tokens) -> str:
+    """로그용 오류 정제: 봇 토큰(URL 포함)·민감정보 제거, 길이 제한. traceback/원문 body 는 기록하지 않는다."""
+    import re
+    text = str(obj)
+    for t in tokens + (os.environ.get('TELEGRAM_BOT_TOKEN'),):
+        if t:
+            text = text.replace(t, '[REDACTED]')
+    text = re.sub(r'/bot[^/\s]+/', '/bot[REDACTED]/', text)
+    try:
+        text = mask_sensitive_info(text)
+    except Exception:
+        pass
+    return text[:200]
 
 
 def mask_sensitive_info(text: str) -> str:
