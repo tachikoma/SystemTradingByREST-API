@@ -16,7 +16,10 @@ Usage:
 from __future__ import annotations
 
 import hashlib
+import hmac
+import io
 import json
+import math
 import os
 import re
 import time
@@ -45,7 +48,8 @@ def _default_approvals_dir() -> Path:
 _RID_RE = re.compile(r'^[0-9a-f]{8}$')
 _DEFAULT_TTL_SEC = 1800.0  # 30분
 # 승인 JSON 에 저장을 허용하는 최상위 필드(화이트리스트). 값(평문)은 절대 포함하지 않는다.
-_ALLOWED_FIELDS = ('id', 'keys', 'created_at', 'status', 'handled_by', 'handled_at', 'applied', 'reason')
+_CLOCK_SKEW_SEC = 60.0
+_ALLOWED_FIELDS = ('id', 'salt', 'keys', 'created_at', 'status', 'handled_by', 'handled_at', 'applied', 'reason')
 
 
 def fingerprint(value: Optional[str]) -> str:
@@ -53,6 +57,22 @@ def fingerprint(value: Optional[str]) -> str:
     if value is None:
         return 'absent'
     return hashlib.sha256(str(value).encode('utf-8')).hexdigest()[:8]
+
+
+def salted_digest(salt: str, value: Optional[str]) -> str:
+    """승인 무결성 비교용 전체 sha256(salt+value). 값이 없으면 'absent'. 표시용 fingerprint 와 분리."""
+    if value is None:
+        return 'absent'
+    return hashlib.sha256((salt + '\x00' + str(value)).encode('utf-8')).hexdigest()
+
+
+def _parse_ttl(raw: Any) -> float:
+    """finite 양수만 허용. NaN/Inf/0/음수/비수치는 기본값(fail-closed 쪽)으로."""
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_TTL_SEC
+    return v if math.isfinite(v) and v > 0 else _DEFAULT_TTL_SEC
 
 
 def _is_restart_key(k: str) -> bool:
@@ -76,10 +96,7 @@ class EnvApprover(threading.Thread):
         self.apply_callback = apply_callback
         self.approvals_dir = Path(approvals_dir) if approvals_dir else _default_approvals_dir()
         self.dotenv_path = str(dotenv_path) if dotenv_path else str(Path(__file__).resolve().parents[1] / '.env')
-        try:
-            self.ttl_sec = float(ttl_sec if ttl_sec is not None else os.environ.get('ENV_APPROVAL_TTL', _DEFAULT_TTL_SEC))
-        except (TypeError, ValueError):
-            self.ttl_sec = _DEFAULT_TTL_SEC
+        self.ttl_sec = _parse_ttl(ttl_sec if ttl_sec is not None else os.environ.get('ENV_APPROVAL_TTL', _DEFAULT_TTL_SEC))
         self._stop_event = threading.Event()
         self._last_update_id: Optional[int] = None
 
@@ -95,7 +112,7 @@ class EnvApprover(threading.Thread):
         safe = {k: data[k] for k in _ALLOWED_FIELDS if k in data}
         keys = {}
         for name, meta in (data.get('keys') or {}).items():
-            keys[name] = {'old_fp': meta.get('old_fp'), 'new_fp': meta.get('new_fp')}
+            keys[name] = {k: meta.get(k) for k in ('old_fp', 'new_fp', 'new_digest')}
         safe['keys'] = keys
         path = self.approvals_dir / f"{data['id']}.json"
         tmp = path.with_suffix('.json.tmp')
@@ -104,22 +121,31 @@ class EnvApprover(threading.Thread):
             f.write(json.dumps(safe, ensure_ascii=False))
         os.replace(tmp, path)
 
-    def _read_env_value(self, key: str) -> Optional[str]:
-        """승인 시점에 .env 에서 값을 다시 읽는다(디스크에 저장된 값에 의존하지 않음)."""
-        return dict(dotenv_values(self.dotenv_path) or {}).get(key)
+    def _read_env_snapshot(self, attempts: int = 3) -> Optional[Dict[str, Optional[str]]]:
+        """.env 를 한 번에 읽은 단일 스냅샷. 읽는 동안 파일이 바뀌면 재시도, 계속 바뀌면 None."""
+        path = Path(self.dotenv_path)
+        for _ in range(attempts):
+            st1 = path.stat()
+            raw = path.read_bytes()
+            st2 = path.stat()
+            if (st1.st_mtime_ns, st1.st_size) == (st2.st_mtime_ns, st2.st_size) and len(raw) == st2.st_size:
+                return dict(dotenv_values(stream=io.StringIO(raw.decode('utf-8'))) or {})
+        return None
 
     def create_request(self, changed: Dict[str, Any]) -> str:
         """changed: {key: (old, new)}. 키 이름과 값 지문만 저장하고 값은 보관하지 않는다."""
         rid = uuid.uuid4().hex[:8]
+        salt = uuid.uuid4().hex
         keys = {}
         for k, v in changed.items():
             try:
                 old, new = v
             except (TypeError, ValueError):
                 old, new = None, v
-            keys[k] = {'old_fp': fingerprint(old), 'new_fp': fingerprint(new)}
+            keys[k] = {'old_fp': fingerprint(old), 'new_fp': fingerprint(new), 'new_digest': salted_digest(salt, new)}
         payload = {
             'id': rid,
+            'salt': salt,
             'keys': keys,
             'created_at': time.time(),
             'status': 'pending'
@@ -260,7 +286,16 @@ class EnvApprover(threading.Thread):
             return
 
         # Approve 1) TTL
-        if now - float(data.get('created_at', 0)) > self.ttl_sec:
+        try:
+            created = float(data.get('created_at'))
+        except (TypeError, ValueError):
+            created = float('nan')
+        if not math.isfinite(created) or created > now + _CLOCK_SKEW_SEC or created <= 0:
+            data.update(status='rejected', handled_by=chat_id, handled_at=now, reason='invalid_created_at')
+            self._save(data)
+            send_telegram_message(f'요청 {rid} 의 생성 시각이 유효하지 않아 거부되었습니다.')
+            return
+        if now - created > self.ttl_sec:
             data.update(status='expired', handled_by=chat_id, handled_at=now, reason='ttl')
             self._save(data)
             send_telegram_message(f'요청 {rid} 의 유효시간이 지나 거부되었습니다. 필요하면 .env 를 다시 저장해 새 요청을 생성하세요.')
@@ -269,16 +304,22 @@ class EnvApprover(threading.Thread):
         # Approve 2) .env 현재 값의 지문과 요청 지문 대조 (값은 메모리에서만 사용)
         current: Dict[str, Optional[str]] = {}
         stale = []
+        salt = str(data.get('salt', ''))
         try:
-            for k, meta in data['keys'].items():
-                v = self._read_env_value(k)
-                current[k] = v
-                if fingerprint(v) != meta.get('new_fp'):
-                    stale.append(k)
+            snap = self._read_env_snapshot()
         except Exception as e:
             logger.error('Approval env re-read failed for %s: %s', rid, type(e).__name__)
             send_telegram_message(f'요청 {rid} 처리 중 .env 재조회에 실패했습니다.')
             return
+        if snap is None:
+            send_telegram_message(f'요청 {rid}: .env 가 변경 중이라 확인할 수 없습니다. 잠시 후 다시 /approve 하세요.')
+            return
+        for k, meta in data['keys'].items():
+            v = snap.get(k)
+            current[k] = v
+            expected = meta.get('new_digest')
+            if not isinstance(expected, str) or not hmac.compare_digest(salted_digest(salt, v), expected):
+                stale.append(k)
         if stale:
             data.update(status='rejected', handled_by=chat_id, handled_at=now, reason='stale')
             self._save(data)

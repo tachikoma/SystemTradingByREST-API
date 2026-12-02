@@ -43,7 +43,9 @@ def test_request_json_has_no_plaintext(env, caplog):
     rid = ap.create_request({"KIWOOM_MOCK_APPKEY": (OLD, NEW), "KIWOOM_MOCK_SECRETKEY": (None, SEC)})
     txt = _all_files_text(tmp)
     data = json.loads((tmp / "ap" / f"{rid}.json").read_text())
-    assert data["keys"]["KIWOOM_MOCK_APPKEY"] == {"old_fp": fingerprint(OLD), "new_fp": fingerprint(NEW)}
+    m = data["keys"]["KIWOOM_MOCK_APPKEY"]
+    assert (m["old_fp"], m["new_fp"]) == (fingerprint(OLD), fingerprint(NEW))
+    assert set(m) == {"old_fp", "new_fp", "new_digest"}
     for s in ALL:
         assert s not in txt and s not in "\n".join(sent) and s not in caplog.text
     assert (tmp / "ap" / f"{rid}.json").stat().st_mode & 0o777 == 0o600
@@ -136,3 +138,114 @@ def test_exception_paths_do_not_leak(env, caplog, monkeypatch):
     out = caplog.text + "\n".join(sent)
     assert BOT not in out and "bad value" not in out
     assert "Traceback" not in caplog.text
+
+
+# ---- Codex 리뷰 반영 ----
+def test_real_notifier_send_failure_does_not_leak_token(monkeypatch, caplog):
+    """발송 함수를 stub 하지 않고 requests.post 만 합성 예외로 대체."""
+    import requests
+    import util.notifier as nt
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    caplog.set_level(logging.DEBUG)
+
+    def post(url, **k):
+        raise requests.exceptions.ConnectionError(f"HTTPSConnectionPool: /bot{BOT}/sendMessage {NEW}")
+    monkeypatch.setattr(nt.requests, "post", post)
+    assert nt.send_telegram_message("hello") is False
+    assert nt.send_telegram_traceback("x" * 3000) is False
+
+    class R:
+        status_code = 400
+        text = f"bad /bot{BOT}/ {NEW}"
+        def json(self): return {"ok": False, "description": BOT}
+    monkeypatch.setattr(nt.requests, "post", lambda *a, **k: R())
+    nt.send_telegram_message("hello")
+    nt.send_telegram_traceback("x" * 3000)
+
+    def post2(url, **k):
+        raise RuntimeError(f"boom {BOT} {NEW}")
+    monkeypatch.setattr(nt.requests, "post", post2)
+    nt.send_telegram_message("hello")
+    for s in (BOT, NEW):
+        assert s not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_approver_flow_with_real_notifier_no_leak(env, monkeypatch, caplog):
+    import requests
+    import util.notifier as nt
+    ap, _, _, _, tmp = env
+    monkeypatch.setattr(ea, "send_telegram_message", nt.send_telegram_message)
+    monkeypatch.setattr(ea, "send_message", nt.send_message)
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(nt.requests, "post", lambda url, **k: (_ for _ in ()).throw(
+        requests.exceptions.ConnectionError(f"/bot{BOT}/sendMessage")))
+    caplog.set_level(logging.DEBUG)
+    rid = ap.create_request({"KIWOOM_MOCK_APPKEY": (OLD, NEW)})
+    _cmd(ap, "/approve", rid)
+    assert BOT not in caplog.text and NEW not in caplog.text + _all_files_text(tmp)
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", "-inf", "0", "-5", "abc", ""])
+def test_ttl_invalid_values_fall_back(bad):
+    assert EnvApprover(bot_token=BOT, ttl_sec=bad).ttl_sec == 1800.0
+
+
+@pytest.mark.parametrize("bad", ["nan", "inf", -1, 0, None, "x", "FUTURE"])
+def test_created_at_invalid_rejected(env, bad):
+    ap, _, _, applied, tmp = env
+    rid = ap.create_request({"RSI_BUY_THRESHOLD": ("3", "4")})
+    f = tmp / "ap" / f"{rid}.json"
+    d = json.loads(f.read_text())
+    d["created_at"] = time.time() + 3600 if bad == "FUTURE" else bad
+    f.write_text(json.dumps(d).replace('"nan"', 'NaN').replace('"inf"', 'Infinity'))
+    _cmd(ap, "/approve", rid)
+    assert json.loads(f.read_text())["status"] == "rejected" and applied == []
+
+
+def test_single_snapshot_on_multikey_race(env, monkeypatch):
+    """승인 중 .env 가 바뀌어도 한 번 읽은 스냅샷으로만 대조/적용한다."""
+    ap, dotenv, _, applied, tmp = env
+    dotenv.write_text("RSI_BUY_THRESHOLD=4\nCASH_RESERVE_RATIO=0.3\n")
+    rid = ap.create_request({"RSI_BUY_THRESHOLD": ("3", "4"), "CASH_RESERVE_RATIO": ("0.2", "0.3")})
+    calls = {"n": 0}
+    orig = ea.dotenv_values
+
+    def racing(*a, **k):
+        calls["n"] += 1
+        r = orig(*a, **k)
+        dotenv.write_text("RSI_BUY_THRESHOLD=9\nCASH_RESERVE_RATIO=0.9\n")  # 읽은 뒤 교체
+        return r
+    monkeypatch.setattr(ea, "dotenv_values", racing)
+    _cmd(ap, "/approve", rid)
+    assert calls["n"] == 1
+    assert applied == [{"RSI_BUY_THRESHOLD": (None, "4"), "CASH_RESERVE_RATIO": (None, "0.3")}]
+
+
+def test_snapshot_retry_then_give_up(env, monkeypatch):
+    ap, dotenv, sent, applied, tmp = env
+    rid = ap.create_request({"RSI_BUY_THRESHOLD": ("3", "4")})
+    n = {"i": 0}
+    real = type(dotenv).stat
+
+    def flip(self, *a, **k):
+        r = real(self, *a, **k)
+        if self == dotenv:
+            n["i"] += 1
+            dotenv.write_text("RSI_BUY_THRESHOLD=4\n" + "#" * n["i"])  # 읽는 동안 계속 변경
+        return r
+    monkeypatch.setattr(type(dotenv), "stat", flip)
+    _cmd(ap, "/approve", rid)
+    monkeypatch.undo()
+    assert applied == [] and json.loads((tmp / "ap" / f"{rid}.json").read_text())["status"] == "pending"
+
+
+def test_integrity_uses_full_salted_digest(env):
+    ap, _, _, _, tmp = env
+    rid = ap.create_request({"KIWOOM_MOCK_APPKEY": (OLD, NEW)})
+    d = json.loads((tmp / "ap" / f"{rid}.json").read_text())
+    m = d["keys"]["KIWOOM_MOCK_APPKEY"]
+    assert len(m["new_digest"]) == 64 and m["new_digest"] != m["new_fp"]
+    assert m["new_digest"] == ea.salted_digest(d["salt"], NEW)
