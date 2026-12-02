@@ -155,14 +155,31 @@ def sell(c, qty=10, code=CODE):
 
 
 def ledger_lines(tmp_path):
-    return [json.loads(l) for l in (tmp_path / ol.DEFAULT_FILENAME).read_text(encoding='utf-8').splitlines()]
+    recs = [json.loads(l) for l in (tmp_path / ol.DEFAULT_FILENAME).read_text(encoding='utf-8').splitlines()]
+    assert recs[0]['event'] == 'HEADER'
+    return recs[1:]
 
 
 # ------------------------------------------------------------- classification
 @pytest.mark.parametrize('meta,body,state', [
     ({'sent': True, 'status': 200}, {'return_code': 0, 'ord_no': '1'}, 'CONFIRMED'),
     ({'sent': True, 'status': 200}, {'return_code': 20, 'return_msg': 'x'}, 'REJECTED'),
-    ({'sent': True, 'status': 200}, {'return_code': 5}, 'REJECTED'),
+    ({'sent': True, 'status': 200}, {'return_code': 5}, 'UNCERTAIN'),          # 요청 한도: 접수 여부 불명
+    ({'sent': True, 'status': 429}, {'return_code': 5}, 'UNCERTAIN'),
+    ({'sent': True, 'status': 429}, {'return_code': 20}, 'UNCERTAIN'),          # 429 + 비0 코드
+    ({'sent': True, 'status': 429}, None, 'UNCERTAIN'),
+    ({'sent': True, 'status': 200}, {'ord_no': '7'}, 'UNCERTAIN'),              # ord_no 있어도 return_code 누락
+    ({'sent': True, 'status': 200}, {'return_code': 'x', 'ord_no': '7'}, 'UNCERTAIN'),
+    ({'sent': True, 'status': 200}, {'return_code': None, 'ord_no': '7'}, 'UNCERTAIN'),
+    ({'sent': True, 'status': 200}, {'return_code': '', 'ord_no': '7'}, 'UNCERTAIN'),
+    ({'sent': True, 'status': 200}, {'return_code': 1.5, 'ord_no': '7'}, 'UNCERTAIN'),
+    ({'sent': True, 'status': 200}, {'return_code': True, 'ord_no': '7'}, 'UNCERTAIN'),
+    ({'sent': True, 'status': 200}, {'return_code': 20}, 'REJECTED'),
+    ({'sent': True, 'status': 200}, {'return_code': 0, 'ord_no': '  '}, 'UNCERTAIN'),   # 빈 주문번호
+    ({'sent': True, 'status': 200}, {'return_code': 0, 'ord_no': None}, 'UNCERTAIN'),
+    ({'sent': True, 'status': 200}, {'return_code': '0', 'ord_no': '7'}, 'CONFIRMED'),
+    ({'sent': True, 'status': 201}, {'return_code': 0, 'ord_no': '7'}, 'UNCERTAIN'),     # 200 만 확정
+    ({'sent': True, 'status': 200}, {'return_code': 0, 'ord_no': {'a': 1}}, 'UNCERTAIN'),
     ({'sent': True, 'status': 400}, {'return_code': 2}, 'REJECTED'),
     ({'sent': True, 'status': 200}, {'return_code': 0}, 'UNCERTAIN'),         # 성공인데 주문번호 없음
     ({'sent': True, 'status': 200}, {}, 'UNCERTAIN'),
@@ -251,15 +268,24 @@ def test_restart_preserves_latch_and_sends_nothing(tmp_path, broker):
 
 def test_explicit_reject_no_latch_and_retry_ok(tmp_path, broker):
     c = make_client(tmp_path, broker.port)
-    for mode in ('reject', 'ratelimit'):
-        broker.mode = mode
-        r = buy(c)
-        assert r['success'] is False and r['error_code'] in ('20', '5')
-        assert c.get_uncertain_orders() == []
+    broker.mode = 'reject'
+    r = buy(c)
+    assert r['success'] is False and r['error_code'] == '20'
+    assert c.get_uncertain_orders() == []
     broker.mode = 'ok'
     assert buy(c)['success'] is True
-    assert broker.order_hits == 3
-    assert [l['event'] for l in ledger_lines(tmp_path)].count('REJECTED') == 2
+    assert broker.order_hits == 2
+    assert [l['event'] for l in ledger_lines(tmp_path)].count('REJECTED') == 1
+
+
+def test_rate_limit_return_code_5_is_uncertain_and_latches(tmp_path, broker):
+    c = make_client(tmp_path, broker.port)
+    broker.mode = 'ratelimit'
+    r = buy(c)
+    assert r['error_code'] == 'ORDER_UNCERTAIN'
+    broker.mode = 'ok'
+    assert buy(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
+    assert broker.order_hits == 1
 
 
 def test_no_token_not_sent_is_rejected_without_latch(tmp_path, broker):
@@ -285,7 +311,7 @@ def test_token_invalid_8005_never_resends(tmp_path):
 
 def test_ledger_write_failure_blocks_send(tmp_path, broker, monkeypatch):
     c = make_client(tmp_path, broker.port)
-    monkeypatch.setattr(c._order_ledger, '_append', lambda rec: (_ for _ in ()).throw(ol.LedgerWriteError('disk')))
+    monkeypatch.setattr(c._order_ledger, '_append_locked', lambda recs: (_ for _ in ()).throw(ol.LedgerWriteError('disk')))
     r = buy(c)
     assert r['error_code'] == 'ORDER_LEDGER_UNAVAILABLE' and broker.order_hits == 0
 
@@ -345,19 +371,7 @@ def test_crash_before_post_intent_only(tmp_path):
     led2 = ol.OrderLedger(tmp_path, boot_id='boot-b')
     assert led2.get(iid)['state'] == ol.UNCERTAIN
     assert led2.blocking_intent(CODE)['intent_id'] == iid
-    assert ledger_lines(tmp_path)[-1]['event'] == 'UNCERTAIN'
-
-
-def test_torn_last_line_is_tolerated(tmp_path):
-    led = ol.OrderLedger(tmp_path, boot_id='a')
-    iid, _ = led.begin_intent(CODE, 'BUY', 1, 0, '03', 0, 'kt10000')
-    with open(tmp_path / ol.DEFAULT_FILENAME, 'ab') as f:
-        f.write(b'{"v":1,"event":"CONFIR')          # 부분 기록
-    led2 = ol.OrderLedger(tmp_path, boot_id='b')
-    assert led2.get(iid)['state'] == ol.UNCERTAIN
-    iid2, blk = led2.begin_intent('222222', 'BUY', 1, 0, '03', 0, 'kt10000')   # 이후 append 도 정상
-    assert iid2 and blk is None
-    assert ol.OrderLedger(tmp_path, boot_id='c').get(iid2)['state'] == ol.UNCERTAIN
+    assert ledger_lines(tmp_path)[-1]['event'] == 'INTENT'     # 읽을 때만 UNCERTAIN 간주 (원장에 임의 이벤트 추가 없음)
 
 
 def test_concurrent_same_code_only_one_intent(tmp_path):
@@ -370,7 +384,273 @@ def test_concurrent_same_code_only_one_intent(tmp_path):
     assert len([r for r in results if r]) == 1
 
 
-# ------------------------------------------------------------- 브로커 대조
+# ======================================================= 원장 fail-closed (P1-3)
+def _raw_ledger(tmp_path):
+    return tmp_path / ol.DEFAULT_FILENAME
+
+
+def test_short_write_then_enospc_sends_nothing(tmp_path, broker, monkeypatch):
+    """전체 bytes 를 쓰지 못하면(부분 기록 후 ENOSPC) POST 0건, 부분 기록은 되돌려진다."""
+    c = make_client(tmp_path, broker.port)
+    real_write = os.write
+    calls = {'n': 0}
+
+    def short_then_fail(fd, data):
+        calls['n'] += 1
+        if calls['n'] == 1:
+            return real_write(fd, data[: max(1, len(data) // 2)])    # short write
+        raise OSError(28, 'No space left on device')
+    monkeypatch.setattr(ol.os, 'write', short_then_fail)
+    r = buy(c)
+    monkeypatch.undo()
+    assert r['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    assert broker.order_hits == 0
+    raw = _raw_ledger(tmp_path).read_bytes() if _raw_ledger(tmp_path).exists() else b''
+    assert raw == b'' or raw.endswith(b'\n')          # 반쪽 레코드가 남지 않음
+
+
+def test_short_write_unrecoverable_poisons_ledger_and_restart_blocks(tmp_path, broker, monkeypatch):
+    c = make_client(tmp_path, broker.port)
+    real_write = os.write
+    n = {'i': 0}
+
+    def short_then_fail(fd, data):
+        n['i'] += 1
+        if n['i'] == 1:
+            return real_write(fd, data[:20])
+        raise OSError(28, 'ENOSPC')
+    monkeypatch.setattr(ol.os, 'write', short_then_fail)
+    monkeypatch.setattr(ol.os, 'ftruncate', lambda *a: (_ for _ in ()).throw(OSError(5, 'EIO')))
+    assert buy(c)['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    monkeypatch.undo()
+    assert broker.order_hits == 0
+    # 같은 프로세스: 이후 모든 주문 차단 (다른 종목 포함)
+    assert buy(c, code='111111')['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    # 재기동: 반쪽 레코드 → 손상 → 추가 주문 0건
+    c2 = make_client(tmp_path, broker.port, ledger=ol.OrderLedger(tmp_path))
+    assert c2._order_ledger.corrupt_reason
+    assert buy(c2, code='222222')['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    assert broker.order_hits == 0
+
+
+def test_zero_length_write_is_failure(tmp_path, broker, monkeypatch):
+    c = make_client(tmp_path, broker.port)
+    monkeypatch.setattr(ol.os, 'write', lambda fd, data: 0)
+    assert buy(c)['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    monkeypatch.undo()
+    assert broker.order_hits == 0
+
+
+def test_fsync_failure_blocks_send_and_poisons(tmp_path, broker, monkeypatch):
+    c = make_client(tmp_path, broker.port)
+    monkeypatch.setattr(ol.os, 'fsync', lambda fd: (_ for _ in ()).throw(OSError(5, 'EIO')))
+    assert buy(c)['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    monkeypatch.undo()
+    assert broker.order_hits == 0
+    assert buy(c, code='111111')['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'   # fsync 실패 후 상태 불신 → 계속 차단
+    assert broker.order_hits == 0
+
+
+def test_dir_fsync_failure_blocks_send(tmp_path, broker, monkeypatch):
+    c = make_client(tmp_path, broker.port)
+    real = os.fsync
+    state = {'n': 0}
+
+    def fsync(fd):
+        state['n'] += 1
+        if state['n'] == 2:           # 1: 파일, 2: 디렉터리
+            raise OSError(5, 'EIO')
+        return real(fd)
+    monkeypatch.setattr(ol.os, 'fsync', fsync)
+    assert buy(c)['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    monkeypatch.undo()
+    assert broker.order_hits == 0
+
+
+def _good_ledger(tmp_path):
+    led = ol.OrderLedger(tmp_path, boot_id='a')
+    led.begin_intent(CODE, 'BUY', 1, 1000, '00', 0, 'kt10000')
+    i2, _ = led.begin_intent('111111', 'BUY', 1, 1000, '00', 0, 'kt10000')
+    led.mark_confirmed(i2, 'N1')
+    return led
+
+
+@pytest.mark.parametrize('corrupt', [
+    'middle_garbage', 'torn_tail', 'unknown_schema', 'unknown_event', 'cleared_event', 'bad_field',
+    'unknown_intent_transition', 'illegal_transition', 'duplicate_intent', 'missing_header',
+    'header_midfile', 'non_object',
+])
+def test_corrupt_ledger_blocks_all_orders_after_restart(tmp_path, broker, corrupt):
+    _good_ledger(tmp_path)
+    path = _raw_ledger(tmp_path)
+    lines = path.read_bytes().split(b'\n')[:-1]
+    recs = [json.loads(l) for l in lines]
+    enc = lambda r: json.dumps(r).encode()
+    if corrupt == 'middle_garbage':
+        lines.insert(2, b'{not json')
+    elif corrupt == 'torn_tail':
+        lines.append(b'{"v":1,"event":"CONFIR')
+        path.write_bytes(b'\n'.join(lines))        # 개행 없는 끝줄
+        lines = None
+    elif corrupt == 'unknown_schema':
+        recs[1]['v'] = 2; lines[1] = enc(recs[1])
+    elif corrupt == 'unknown_event':
+        lines.append(enc({'v': 1, 'event': 'MYSTERY', 'intent_id': recs[1]['intent_id']}))
+    elif corrupt == 'cleared_event':
+        lines.append(enc({'v': 1, 'event': 'CLEARED', 'intent_id': recs[1]['intent_id']}))
+    elif corrupt == 'bad_field':
+        recs[1]['qty'] = 'ten'; lines[1] = enc(recs[1])
+    elif corrupt == 'unknown_intent_transition':
+        lines.append(enc({'v': 1, 'event': 'CONFIRMED', 'intent_id': 'ghost'}))
+    elif corrupt == 'illegal_transition':      # 종결된 intent 에 또 전이
+        lines.append(enc({'v': 1, 'event': 'REJECTED', 'intent_id': recs[2]['intent_id']}))
+    elif corrupt == 'duplicate_intent':
+        lines.append(lines[1])
+    elif corrupt == 'missing_header':
+        lines = lines[1:]
+    elif corrupt == 'header_midfile':
+        lines.append(lines[0])
+    elif corrupt == 'non_object':
+        lines.append(b'[1,2,3]')
+    if lines is not None:
+        path.write_bytes(b'\n'.join(lines) + b'\n')
+    led = ol.OrderLedger(tmp_path)
+    assert led.corrupt_reason, corrupt
+    c = make_client(tmp_path, broker.port, ledger=led)
+    for code in (CODE, '111111', '999999'):
+        assert buy(c, code=code)['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+        assert sell(c, code=code)['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    assert broker.order_hits == 0
+    assert c.reconcile_uncertain_orders() == {}       # 손상 시 대조로 해제하지 않음
+
+
+def test_corruption_appearing_while_running_is_detected(tmp_path, broker):
+    """기동 후 다른 주체가 원장을 손상시켜도 매 주문마다 재조회하므로 차단된다."""
+    c = make_client(tmp_path, broker.port)
+    assert buy(c, code='111111')['success']
+    with open(_raw_ledger(tmp_path), 'ab') as f:
+        f.write(b'garbage\n')
+    assert buy(c, code='222222')['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    assert broker.order_hits == 1
+
+
+# ============================================== 계좌/모드 identity + flock (P1-4)
+def test_identity_isolated_files_and_mismatch_blocks(tmp_path):
+    a = ol.OrderLedger(tmp_path, identity=ol.make_identity('mock', 'KEY-A'))
+    b = ol.OrderLedger(tmp_path, identity=ol.make_identity('real', 'KEY-A'))
+    c = ol.OrderLedger(tmp_path, identity=ol.make_identity('mock', 'KEY-B'))
+    assert len({a.path, b.path, c.path}) == 3
+    iid, _ = a.begin_intent(CODE, 'BUY', 1, 0, '03', 0, 'kt10000')
+    assert b.blocking_intent(CODE) is None and c.blocking_intent(CODE) is None   # 격리
+    assert 'KEY-A' not in a.path.read_text()                                      # 키 원문 미기록
+    # 파일을 다른 identity 로 열면(복사·오설정) 손상과 동일하게 차단
+    wrong = ol.OrderLedger(tmp_path, filename=a.path.name, identity=ol.make_identity('real', 'KEY-A'))
+    assert 'identity' in (wrong.corrupt_reason or '')
+    with pytest.raises(ol.LedgerCorruptError):
+        wrong.begin_intent('333333', 'BUY', 1, 0, '03', 0, 'kt10000')
+
+
+def test_two_ledger_objects_see_each_others_intent(tmp_path):
+    l1 = ol.OrderLedger(tmp_path)
+    l2 = ol.OrderLedger(tmp_path)           # 같은 파일, 별도 객체 (생성 시점엔 서로의 기록 없음)
+    iid, blk = l1.begin_intent(CODE, 'BUY', 1, 0, '03', 0, 'kt10000')
+    assert iid and blk is None
+    iid2, blk2 = l2.begin_intent(CODE, 'SELL', 1, 0, '03', 0, 'kt10001')    # 재조회로 발견 → 차단
+    assert iid2 is None and blk2['intent_id'] == iid
+    l1.mark_confirmed(iid, 'X1')
+    iid3, _ = l2.begin_intent(CODE, 'SELL', 1, 0, '03', 0, 'kt10001')
+    assert iid3
+
+
+def test_many_threads_many_objects_one_intent(tmp_path):
+    results = []
+
+    def go():
+        results.append(ol.OrderLedger(tmp_path).begin_intent(CODE, 'BUY', 1, 0, '03', 0, 'kt10000')[0])
+    ts = [threading.Thread(target=go) for _ in range(12)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    assert len([r for r in results if r]) == 1
+    assert len(ledger_lines(tmp_path)) == 1
+
+
+def test_multi_process_concurrent_orders_single_post(tmp_path, broker):
+    """별도 프로세스 6개가 같은 종목에 동시에 주문 → 첫 주문이 불확실이면 브로커 POST 정확히 1건.
+    (확정으로 종결된 뒤의 순차 주문은 정상 허용이므로, 경합 검증은 불확실 결과로 한다.)"""
+    broker.mode = '503'
+
+    script = textwrap.dedent(f"""
+        import sys, datetime, threading, time
+        sys.path.insert(0, {ROOT!r})
+        from api.Kiwoom import Kiwoom
+        from util import order_ledger as ol
+        from util.time_helper import get_korea_time
+        c = Kiwoom.__new__(Kiwoom)
+        c.mock = True; c.base_url = 'http://127.0.0.1:{broker.port}'
+        c.access_token = 'x'; c.token_expires_in = get_korea_time() + datetime.timedelta(hours=1)
+        c._auth_lock = threading.Lock(); c._last_auth_attempt_ts = float('-inf'); c._last_auth_alert_ts = float('-inf')
+        c._last_auth_ok = True; c._last_login_token = None; c._last_no_token_log_ts = float('-inf')
+        c.balance = {{}}; c.order = {{}}
+        c.order_session = Kiwoom._build_order_session()
+        c._order_ledger = ol.OrderLedger({str(tmp_path)!r}, identity='mock:test'); c._order_ledger_lock = threading.Lock()
+        while time.time() < float(sys.argv[1]): pass
+        r = c.send_order('t', '1001', 0, '{CODE}', 5, 1000, '00')
+        print('RESULT', r['success'], r.get('error_code'))
+    """)
+    start = time.time() + 3
+    procs = [subprocess.Popen([sys.executable, '-I', '-c', script, str(start)], stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE) for _ in range(6)]
+    outs = [p.communicate(timeout=90) for p in procs]
+    assert all(p.returncode == 0 for p in procs), [o[1][-300:] for o in outs]
+    results = [o[0].decode().split('RESULT')[1].split() for o in outs]
+    assert sum(1 for r in results if r[1] == 'ORDER_UNCERTAIN') == 1, results
+    assert sum(1 for r in results if r[1] == 'ORDER_BLOCKED_UNCERTAIN') == 5, results
+    assert broker.order_hits == 1
+    ev = [l['event'] for l in ol_lines_for(tmp_path, 'mock:test')]
+    assert ev == ['INTENT', 'UNCERTAIN']
+
+
+def ol_lines_for(tmp_path, identity):
+    p = tmp_path / f'order_intents.{ol._slug(identity)}.jsonl'
+    recs = [json.loads(l) for l in p.read_text(encoding='utf-8').splitlines()]
+    return recs[1:]
+
+
+def test_other_process_inflight_intent_blocks_this_process(tmp_path, broker):
+    """다른 프로세스가 INTENT 를 쓰고 아직 결과 전인 동안 이 프로세스의 같은 종목 주문은 HTTP 0건."""
+    script = textwrap.dedent(f"""
+        import sys
+        sys.path.insert(0, {ROOT!r})
+        from util import order_ledger as ol
+        ol.OrderLedger({str(tmp_path)!r}).begin_intent('{CODE}', 'BUY', 5, 1000, '00', 0, 'kt10000')
+    """)
+    assert subprocess.run([sys.executable, '-I', '-c', script], timeout=60).returncode == 0
+    c = make_client(tmp_path, broker.port)         # 이 프로세스의 ledger 객체는 INTENT 이전에 생성됨
+    assert buy(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
+    assert broker.order_hits == 0
+
+
+def test_flock_timeout_fails_closed(tmp_path, broker, monkeypatch):
+    import fcntl
+    c = make_client(tmp_path, broker.port)
+    monkeypatch.setattr(ol, 'LOCK_TIMEOUT_SEC', 0.2)
+    holder = os.open(str(c._order_ledger.lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    try:
+        assert buy(c)['error_code'] == 'ORDER_LEDGER_UNAVAILABLE'
+    finally:
+        os.close(holder)
+    assert broker.order_hits == 0
+
+
+def test_kiwoom_ledger_binds_mode_and_appkey_identity(tmp_path, monkeypatch):
+    monkeypatch.setenv('ORDER_LEDGER_DIR', str(tmp_path))
+    k1 = Kiwoom.__new__(Kiwoom); k1.mock = True; k1.appkey = 'KEY-A'
+    k2 = Kiwoom.__new__(Kiwoom); k2.mock = False; k2.appkey = 'KEY-A'
+    p1, p2 = k1._get_order_ledger().path, k2._get_order_ledger().path
+    assert p1 != p2 and p1.parent == tmp_path
+
+
+# ====================================================== 브로커 대조 (P1-2)
 def latch_one(c, broker, qty=10, side='BUY'):
     broker.mode = '503'
     (buy if side == 'BUY' else sell)(c, qty=qty)
@@ -388,11 +668,24 @@ def now_hhmmss():
     return get_korea_time().strftime('%H%M%S')
 
 
-def test_reconcile_found_in_open_orders_releases(tmp_path, broker):
+def oo(**kw):
+    o = {'종목코드': CODE, '주문구분': '+매수', '주문수량': 10, '주문가격': 1000, '주문번호': 'B1',
+         '주문시간': now_hhmmss()}
+    o.update(kw)
+    return o
+
+
+def ex(**kw):
+    e = {'종목코드': CODE, '구분': '매수', '주문수량': 10, '체결단가': 1000, '주문번호': 'E1',
+         '주문시간': now_hhmmss(), '체결일자': get_korea_time().strftime('%Y%m%d')}
+    e.update(kw)
+    return e
+
+
+def test_reconcile_unique_open_order_confirms(tmp_path, broker):
     c = make_client(tmp_path, broker.port)
     it = latch_one(c, broker)
-    stub_queries(c, orders=[{'종목코드': CODE, '주문구분': '+매수', '주문수량': 10, '주문번호': 'B1',
-                             '주문시간': now_hhmmss()}])
+    stub_queries(c, orders=[oo()])
     assert c.reconcile_uncertain_orders() == {it['intent_id']: 'CONFIRMED'}
     assert c.get_uncertain_orders() == []
     last = ledger_lines(tmp_path)[-1]
@@ -400,37 +693,85 @@ def test_reconcile_found_in_open_orders_releases(tmp_path, broker):
     assert buy(c)['success'] is True
 
 
-def test_reconcile_found_in_executions(tmp_path, broker):
+def test_reconcile_unique_execution_confirms_even_with_better_fill_price(tmp_path, broker):
     c = make_client(tmp_path, broker.port)
     it = latch_one(c, broker, side='SELL', qty=4)
-    today = get_korea_time().strftime('%Y%m%d')
-    stub_queries(c, execs=[{'종목코드': CODE, '구분': '매도', '주문수량': 4, '주문번호': 'E1',
-                            '주문시간': now_hhmmss(), '체결일자': today}])
+    stub_queries(c, execs=[ex(구분='매도', 주문수량=4, 체결단가=1010), ex(구분='매도', 주문수량=4, 체결단가=1010)])  # 같은 주문의 분할체결 2행
     assert c.reconcile_uncertain_orders()[it['intent_id']] == 'CONFIRMED'
 
 
-def test_reconcile_found_by_balance_delta(tmp_path, broker):
+def test_balance_change_alone_never_confirms(tmp_path, broker):
     c = make_client(tmp_path, broker.port)
     c.balance = {CODE: {'보유수량': 5}}
     it = latch_one(c, broker, qty=10)
-    stub_queries(c, balance={CODE: {'보유수량': 15}})
-    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'CONFIRMED'
+    stub_queries(c, balance={CODE: {'보유수량': 15}})        # 정확히 +10 이지만 수동 주문일 수 있음
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'NOT_FOUND'
+    assert len(c.get_uncertain_orders()) == 1
+    assert buy(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
 
 
 @pytest.mark.parametrize('wrong', [
-    {'주문수량': 9}, {'종목코드': '999999'}, {'주문구분': '-매도'}, {'주문시간': '000001'},
+    {'주문수량': 9}, {'종목코드': '999999'}, {'주문구분': '-매도'}, {'주문가격': 1100}, {'주문가격': 900},
+    {'주문시간': '000001'}, {'주문번호': ''},
 ])
-def test_reconcile_mismatch_keeps_latch(tmp_path, broker, wrong):
-    c = make_client(tmp_path, broker.port)
-    it = latch_one(c, broker)
-    o = {'종목코드': CODE, '주문구분': '+매수', '주문수량': 10, '주문번호': 'B1', '주문시간': now_hhmmss()}
-    o.update(wrong)
-    stub_queries(c, orders=[o])
+def test_reconcile_open_order_mismatch_keeps_latch(tmp_path, broker, wrong):
     if wrong.get('주문시간') == '000001' and now_hhmmss() < '000100':
         pytest.skip('자정 직후')
+    c = make_client(tmp_path, broker.port)
+    it = latch_one(c, broker)
+    stub_queries(c, orders=[oo(**wrong)])
     assert c.reconcile_uncertain_orders()[it['intent_id']] == 'NOT_FOUND'
-    assert len(c.get_uncertain_orders()) == 1                 # 미발견만으로 해제 금지
+    assert len(c.get_uncertain_orders()) == 1
     assert buy(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
+
+
+@pytest.mark.parametrize('wrong', [{'체결단가': 1001}, {'체결단가': 0}, {'구분': '매도'}, {'주문수량': 11}])
+def test_reconcile_execution_mismatch_keeps_latch(tmp_path, broker, wrong):
+    c = make_client(tmp_path, broker.port)
+    it = latch_one(c, broker)                          # 매수 지정가 1000: 1001 에 체결될 수 없음
+    stub_queries(c, execs=[ex(**wrong)])
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'NOT_FOUND'
+    assert len(c.get_uncertain_orders()) == 1
+
+
+def test_reconcile_manual_fill_only_keeps_latch(tmp_path, broker):
+    """수동 주문 체결(수량이 다른 타 주문)만 있는 경우 유지."""
+    c = make_client(tmp_path, broker.port)
+    it = latch_one(c, broker, qty=10)
+    stub_queries(c, orders=[oo(주문수량=3, 주문번호='M1')], execs=[ex(주문수량=7, 주문번호='M2')],
+                 balance={CODE: {'보유수량': 10}})
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'NOT_FOUND'
+    assert len(c.get_uncertain_orders()) == 1
+
+
+def test_reconcile_multiple_candidates_keeps_latch(tmp_path, broker):
+    c = make_client(tmp_path, broker.port)
+    it = latch_one(c, broker)
+    stub_queries(c, orders=[oo(주문번호='B1')], execs=[ex(주문번호='E1')])    # 서로 다른 주문번호 2개
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'AMBIGUOUS'
+    assert len(c.get_uncertain_orders()) == 1
+    stub_queries(c, orders=[oo(주문번호='B1'), oo(주문번호='B2')])
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'AMBIGUOUS'
+    assert buy(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
+
+
+def test_reconcile_same_order_in_open_and_exec_is_single_candidate(tmp_path, broker):
+    c = make_client(tmp_path, broker.port)
+    it = latch_one(c, broker)
+    stub_queries(c, orders=[oo(주문번호='S1')], execs=[ex(주문번호='S1')])
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'CONFIRMED'
+
+
+def test_reconcile_candidate_shared_by_two_intents_is_ambiguous(tmp_path, broker):
+    c = make_client(tmp_path, broker.port)
+    it1 = latch_one(c, broker)
+    broker.mode = '503'
+    buy(c, code='111111')
+    broker.mode = 'ok'
+    stub_queries(c, orders=[oo(주문번호='B1'), oo(종목코드='111111', 주문번호='B1')])
+    out = c.reconcile_uncertain_orders()
+    assert set(out.values()) == {'AMBIGUOUS'}
+    assert len(c.get_uncertain_orders()) == 2
 
 
 def test_reconcile_inconclusive_when_query_failed(tmp_path, broker):
@@ -446,56 +787,69 @@ def test_reconcile_does_not_double_attribute_order_no(tmp_path, broker):
     assert buy(c, qty=10)['order_no']                      # ORD1 로 이미 확정
     broker.mode = '503'
     buy(c, qty=10)
-    stub_queries(c, orders=[{'종목코드': CODE, '주문구분': '+매수', '주문수량': 10, '주문번호': 'ORD1',
-                             '주문시간': now_hhmmss()}])
-    # 같은 주문번호는 이미 다른 intent 에 귀속됨 → 미발견
-    # (브로커가 'ORD1' 을 반환한 것은 mock 이지만 귀속 규칙을 검증)
+    stub_queries(c, orders=[oo(주문번호='ORD1')])
     assert list(c.reconcile_uncertain_orders().values()) == ['NOT_FOUND']
 
 
-def test_clear_uncertain_manual(tmp_path, broker):
+def test_market_order_reconcile_ignores_price(tmp_path, broker):
+    c = make_client(tmp_path, broker.port)
+    broker.mode = '503'
+    c.send_order('t', '1001', 0, CODE, 10, 0, '03')
+    broker.mode = 'ok'
+    it = c.get_uncertain_orders()[0]
+    stub_queries(c, orders=[oo(주문가격=0)])
+    assert c.reconcile_uncertain_orders()[it['intent_id']] == 'CONFIRMED'
+
+
+# ===================================== 해제 경로 제거 (P1-1) + 불확실 시 HTTP 0건
+def test_no_clear_uncertain_surface_anywhere():
+    assert not hasattr(Kiwoom, 'clear_uncertain')
+    assert not hasattr(ol.OrderLedger, 'clear')
+    assert not hasattr(ol, 'CLEARED')
+    for rel in ('main.py', 'util/env_approver.py', 'api/Kiwoom.py', 'util/order_ledger.py'):
+        src = open(os.path.join(ROOT, rel), encoding='utf-8').read()
+        assert 'clear_uncertain' not in src, rel
+    import inspect
+    from util.env_approver import EnvApprover
+    assert 'clear_uncertain_callback' not in inspect.signature(EnvApprover.__init__).parameters
+
+
+def test_no_message_can_release_latch(tmp_path, broker, monkeypatch):
+    import util.env_approver as ea
+    from util.env_approver import EnvApprover
+    monkeypatch.setattr(ea, 'send_telegram_message', lambda *a, **k: None)
     c = make_client(tmp_path, broker.port)
     it = latch_one(c, broker)
-    ok, _ = c.clear_uncertain('nope')
-    assert not ok and len(c.get_uncertain_orders()) == 1
-    ok, msg = c.clear_uncertain(it['intent_id'], by='op')
-    assert ok
-    assert c.get_uncertain_orders() == []
-    assert ledger_lines(tmp_path)[-1]['event'] == 'CLEARED'
-    assert not c.clear_uncertain(it['intent_id'])[0]       # 이미 해제됨
-    assert buy(c)['success'] is True
-    # 재기동 후에도 해제 유지
-    assert ol.OrderLedger(tmp_path).latched() == []
+    a = EnvApprover(bot_token='synthetic', approver_chat_id='111', approvals_dir=str(tmp_path / 'appr'))
+    for text in (f"/clear_uncertain {it['intent_id']}", f"/clear_uncertain@bot {it['intent_id']}",
+                 f"/approve {it['intent_id']}", f"/reject {it['intent_id']}"):
+        a._handle_update({'message': {'chat': {'id': '111'}, 'from': {'id': '111'}, 'text': text}})
+    assert len(c.get_uncertain_orders()) == 1
+    assert buy(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
 
 
-# ---------------------------------------------------- /clear_uncertain 권한
-def make_approver(tmp_path, approver_chat_id, cb):
-    from util.env_approver import EnvApprover
-    return EnvApprover(bot_token='synthetic', approver_chat_id=approver_chat_id,
-                       approvals_dir=str(tmp_path / 'appr'), clear_uncertain_callback=cb)
+def test_repeated_calls_while_uncertain_send_zero_http(tmp_path, broker):
+    c = make_client(tmp_path, broker.port)
+    broker.mode = 'timeout'
+    assert buy(c)['error_code'] == 'ORDER_UNCERTAIN'
+    broker.mode = 'ok'
+    hits = broker.order_hits
+    for _ in range(25):
+        assert buy(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
+        assert sell(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
+    assert broker.order_hits == hits == 1
 
 
-def upd(chat, text, sender=None):
-    return {'message': {'chat': {'id': chat}, 'from': {'id': sender if sender is not None else chat}, 'text': text}}
+def test_uncertain_alert_has_no_release_hint(tmp_path, broker, _no_telegram):
+    c = make_client(tmp_path, broker.port)
+    broker.mode = '503'
+    buy(c)
+    assert _no_telegram and all('clear_uncertain' not in m for m in _no_telegram)
 
 
-def test_clear_command_authorization(tmp_path, monkeypatch):
-    import util.env_approver as ea
-    sent = []
-    monkeypatch.setattr(ea, 'send_telegram_message', lambda m, *a, **k: sent.append(m))
-    calls = []
-    cb = lambda iid, by: calls.append((iid, by)) or (True, 'done')
-
-    a = make_approver(tmp_path, '111', cb)
-    a._handle_update(upd(999, '/clear_uncertain abc'))                 # 다른 채팅
-    a._handle_update(upd(111, '/clear_uncertain abc', sender=222))     # 승인 채팅이지만 발신자 불일치
-    a._handle_update(upd(111, '/clear_uncertain'))                     # 인자 없음
-    assert calls == []
-    a._handle_update(upd(111, '/clear_uncertain abc'))
-    assert calls == [('abc', '111')] and sent[-1].startswith('✅')
-
-    calls.clear()
-    open_ = make_approver(tmp_path, '', cb)                            # 승인자 미설정 → fail-closed
-    open_.approver_chat_id = ''
-    open_._handle_update(upd(111, '/clear_uncertain abc'))
-    assert calls == []
+def test_ledger_has_no_released_state_and_unknown_state_after_crash_restart(tmp_path, broker):
+    """주문 전송 직후 크래시 → 재기동: INTENT 잔류는 UNCERTAIN, 매수·매도 모두 HTTP 0건."""
+    test_crash_after_intent_before_response(tmp_path, broker)
+    c = make_client(tmp_path, broker.port)
+    assert sell(c)['error_code'] == 'ORDER_BLOCKED_UNCERTAIN'
+    assert broker.order_hits == 1

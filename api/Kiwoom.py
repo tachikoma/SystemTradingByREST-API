@@ -37,12 +37,33 @@ ORDER_MATCH_SKEW_SEC = 5
 ORDER_MATCH_WINDOW_SEC = 600
 
 
+def _parse_return_code(rc):
+    """정수로 명확히 해석되는 return_code 만 int 로 반환 (누락·비정수·bool·소수는 None)."""
+    if rc is None or isinstance(rc, (bool, float)):
+        return None
+    try:
+        return int(str(rc).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _valid_order_no(v):
+    if isinstance(v, bool) or not isinstance(v, (str, int)):
+        return None
+    v = str(v).strip()
+    return v or None
+
+
 def classify_order_outcome(meta, res_data):
     """주문 POST 결과를 (state, reason) 으로 분류한다.
 
     state: 'CONFIRMED' | 'REJECTED' | 'UNCERTAIN' | 'NOT_SENT'
-    브로커가 처리 전에 명시적으로 거절했다고 확신할 수 있는 경우만 REJECTED,
-    그 외(5xx·3xx·타임아웃·리셋·본문없음·파싱불가·예외)는 모두 UNCERTAIN.
+    기본값은 UNCERTAIN. 다음 둘만 예외다.
+      * CONFIRMED: HTTP 200 + 명시적 return_code=0 + 유효 주문번호
+      * REJECTED : 브로커가 처리 전 거절했음이 명확한 경우 = HTTP 200~499(429 제외) + 정수 return_code
+                   (0·5 제외) + 주문번호 없음
+    429·return_code=5(요청 한도)·5xx·3xx·타임아웃·리셋·본문없음·파싱불가·예외·return_code 누락/비정수는
+    ord_no 존재 여부와 무관하게 모두 UNCERTAIN.
     """
     if not meta.get('sent'):
         return 'NOT_SENT', meta.get('not_sent_reason', 'NOT_SENT')
@@ -51,21 +72,25 @@ def classify_order_outcome(meta, res_data):
     status = meta.get('status')
     if status is None:
         return 'UNCERTAIN', 'NO_STATUS'
+    if status == 429:
+        return 'UNCERTAIN', 'HTTP_429'
     if 300 <= status < 400:
         return 'UNCERTAIN', f'REDIRECT_{status}'
     if status >= 500:
         return 'UNCERTAIN', f'HTTP_{status}'
     if not isinstance(res_data, dict):
         return 'UNCERTAIN', 'NO_BODY_OR_UNPARSABLE'
-    rc = res_data.get('return_code')
-    try:
-        rc_num = int(str(rc).strip()) if rc is not None else None
-    except (TypeError, ValueError):
-        rc_num = None
-    ord_no = res_data.get('ord_no')
-    if status == 200 and ord_no and str(ord_no).strip() and rc_num in (0, None):
-        return 'CONFIRMED', 'ORD_NO'
-    if rc_num is not None and rc_num != 0 and not (ord_no and str(ord_no).strip()) and 200 <= status < 500:
+    rc_num = _parse_return_code(res_data.get('return_code'))
+    if rc_num is None:
+        return 'UNCERTAIN', 'RETURN_CODE_MISSING_OR_INVALID'
+    if rc_num == 5:
+        return 'UNCERTAIN', 'RETURN_CODE_5_RATE_LIMIT'
+    ord_no = _valid_order_no(res_data.get('ord_no'))
+    if rc_num == 0:
+        if status == 200 and ord_no:
+            return 'CONFIRMED', 'ORD_NO'
+        return 'UNCERTAIN', 'SUCCESS_WITHOUT_VALID_ORDER_NO'
+    if not ord_no and 200 <= status < 500:
         return 'REJECTED', f'RETURN_CODE_{rc_num}'
     return 'UNCERTAIN', 'AMBIGUOUS_RESPONSE'
 
@@ -154,7 +179,10 @@ class Kiwoom:
 
         # 재시작 전 불확실 주문이 남아 있으면 로그로 알리고 브로커 대조를 시도 (조회 전용, 실패해도 latch 유지)
         try:
-            if self._get_order_ledger().latched():
+            led0 = self._get_order_ledger()
+            if led0.corrupt_reason:
+                logger.error(f"주문 원장 손상/불일치 → 모든 주문 차단: {led0.corrupt_reason}")
+            elif led0.latched():
                 logger.warning("이전 기동에서 확정되지 않은 주문이 남아 있습니다. 브로커 대조를 시도합니다.")
                 self.reconcile_uncertain_orders()
         except Exception:
@@ -184,7 +212,9 @@ class Kiwoom:
             with lock:
                 led = getattr(self, '_order_ledger', None)
                 if led is None:
-                    led = self._order_ledger = _ol.OrderLedger()
+                    identity = _ol.make_identity('mock' if getattr(self, 'mock', True) else 'real',
+                                                 getattr(self, 'appkey', ''))
+                    led = self._order_ledger = _ol.OrderLedger(identity=identity)
         return led
 
     def _authenticate(self):
@@ -783,7 +813,8 @@ class Kiwoom:
             intent_id, blocker = ledger.begin_intent(code_key, side, order_quantity, order_price,
                                                      order_classification, prior_qty, api_id)
         except _ol.LedgerWriteError as e:
-            logger.error(f"주문 원장 기록 실패로 주문을 전송하지 않습니다: {e}")
+            logger.error(f"주문 원장 기록/검증 실패로 주문을 전송하지 않습니다: {e}")
+            self._alert_ledger_unavailable(str(e))
             result.update({'error_code': 'ORDER_LEDGER_UNAVAILABLE',
                            'error_message': '주문 원장을 기록할 수 없어 주문을 전송하지 않았습니다'})
             return result
@@ -791,7 +822,7 @@ class Kiwoom:
             logger.error(f"불확실 주문 latch로 주문 차단: {code_key} (intent={blocker['intent_id']}, state={blocker['state']})")
             result.update({'error_code': 'ORDER_BLOCKED_UNCERTAIN',
                            'error_message': f"종목 {code_key} 에 확정되지 않은 주문이 있어 신규 주문을 차단했습니다 "
-                                            f"(intent={blocker['intent_id']}). 브로커 대조 또는 /clear_uncertain 필요",
+                                            f"(intent={blocker['intent_id']}). 브로커 주문 내역 대조로 확정되기 전까지 해제되지 않습니다",
                            'intent_id': blocker['intent_id']})
             return result
         result['intent_id'] = intent_id
@@ -857,9 +888,21 @@ class Kiwoom:
             send_telegram_message(
                 f"⚠️ 주문 결과 불확실: {code} {side} {qty}주 ({reason})\n"
                 f"해당 종목 신규 주문 차단됨. intent={intent_id}\n"
-                f"브로커 대조 후 자동 해제되지 않으면 확인 뒤 /clear_uncertain {intent_id}")
+                f"브로커 주문 내역에서 유일·명확한 증거가 확인될 때까지 해제되지 않습니다 (수동 해제 경로 없음).")
         except Exception as e:
             logger.warning(f"불확실 주문 알림 전송 실패: {e}")
+
+    def _alert_ledger_unavailable(self, detail):
+        """원장 손상/기록 실패로 주문이 전부 막힌 경우 운영자 알림 (5분 쓰로틀)."""
+        now = time.monotonic()
+        if now - getattr(self, '_last_ledger_alert_ts', float('-inf')) < 300:
+            return
+        self._last_ledger_alert_ts = now
+        try:
+            from util.notifier import send_telegram_message
+            send_telegram_message(f"🚫 주문 원장 사용 불가 → 신규 주문 전체 차단: {detail[:150]}")
+        except Exception as e:
+            logger.warning(f"원장 장애 알림 전송 실패: {e}")
 
     def get_uncertain_orders(self):
         """latch 중인(INTENT/UNCERTAIN) 주문 목록."""
@@ -886,14 +929,39 @@ class Kiwoom:
         isec = its.hour * 3600 + its.minute * 60 + its.second
         return -ORDER_MATCH_SKEW_SEC <= (osec - isec) <= ORDER_MATCH_WINDOW_SEC
 
-    def reconcile_uncertain_orders(self):
-        """latch 된 주문을 브로커 조회(get_order / get_executions_for_code / get_balance)와 대조.
+    @staticmethod
+    def _price_matches(it, order_price=None, exec_price=None):
+        """의도 가격과 브로커 기록의 가격 일치 여부.
 
-        종목·방향·수량·시각이 일치하는 주문이 발견되면 CONFIRMED 로 전이하고 latch 를 해제한다.
-        발견되지 않으면(또는 조회가 불완전하면) latch 를 유지한다. "미발견"만으로는 절대 해제하지 않는다.
-        반환: {intent_id: 'CONFIRMED'|'NOT_FOUND'|'INCONCLUSIVE'}
+        지정가('00'): 미체결 내역은 주문가격이 같아야 하고, 체결 내역은 체결단가가 한도 가격 이내여야 한다
+        (매수 ≤ 한도, 매도 ≥ 한도). 가격을 알 수 없으면 불일치로 본다. 시장가('03')는 가격 조건 없음.
+        """
+        if str(it.get('classification')) != '00':
+            return True
+        limit = it.get('price')
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            return False
+        if order_price is not None:
+            return int(order_price or 0) == limit
+        if exec_price is not None and int(exec_price or 0) > 0:
+            return int(exec_price) <= limit if it['side'] == 'BUY' else int(exec_price) >= limit
+        return False
+
+    def reconcile_uncertain_orders(self):
+        """latch 된 주문을 브로커 주문 내역(get_order / get_executions_for_code)과 대조한다.
+
+        잔고 증감은 증거로 쓰지 않는다 (수동 주문·타 주문 체결로 오확정될 수 있음).
+        CONFIRMED 전이 조건: 종목·방향·수량·가격·시각 윈도가 일치하고, 다른 intent 에 귀속되지 않은,
+        주문번호를 가진 후보가 "유일"할 것. 후보가 여럿이거나(다른 latch 된 intent 와 후보를 공유하는 경우 포함)
+        없으면 latch 를 유지한다. 조회가 불완전하면 INCONCLUSIVE.
+        반환: {intent_id: 'CONFIRMED'|'NOT_FOUND'|'AMBIGUOUS'|'INCONCLUSIVE'}
         """
         ledger = self._get_order_ledger()
+        if ledger.corrupt_reason:
+            logger.error(f"주문 원장 손상 상태라 대조를 수행하지 않습니다: {ledger.corrupt_reason}")
+            return {}
         pending = ledger.latched()
         outcome = {}
         if not pending:
@@ -905,76 +973,71 @@ class Kiwoom:
         except Exception:
             logger.exception("불확실 주문 대조: get_order 실패")
             open_orders, orders_ok = [], False
-        try:
-            balance = self.get_balance()
-            balance_ok = bool(getattr(self, 'balance_sync_ok', True))
-        except Exception:
-            logger.exception("불확실 주문 대조: get_balance 실패")
-            balance, balance_ok = {}, False
 
+        # 1단계: intent 별 후보(주문번호 → source) 수집
+        cands, execs_ok_by = {}, {}
         for it in pending:
             iid, code, side = it['intent_id'], it['code'], it['side']
             word = '매수' if side == 'BUY' else '매도'
             qty = int(it['qty'])
-            found = None  # (order_no, source)
-
+            found = {}
             if orders_ok:
+                today = get_korea_time().strftime('%Y%m%d')
                 for o in open_orders or []:
-                    if (_ol.normalize_code(o.get('종목코드')) == code and word in str(o.get('주문구분', ''))
+                    ono = o.get('주문번호')
+                    if (ono and ono not in claimed
+                            and _ol.normalize_code(o.get('종목코드')) == code
+                            and word in str(o.get('주문구분', ''))
                             and int(o.get('주문수량') or 0) == qty
-                            and o.get('주문번호') not in claimed
-                            and self._time_matches(it['ts'], o.get('주문시간'), get_korea_time().strftime('%Y%m%d'))):
-                        found = (o.get('주문번호', ''), 'reconcile:open_order')
-                        break
-
+                            and self._price_matches(it, order_price=o.get('주문가격'))
+                            and self._time_matches(it['ts'], o.get('주문시간'), today)):
+                        found[ono] = 'reconcile:open_order'
             execs_ok = True
-            if not found:
-                try:
-                    ord_dt = datetime.datetime.fromisoformat(it['ts']).strftime('%Y%m%d')
-                    execs = self.get_executions_for_code(code, ord_dt=ord_dt) or []
-                except Exception:
-                    logger.exception("불확실 주문 대조: get_executions_for_code 실패")
-                    execs, execs_ok = [], False
-                for e in execs:
-                    if (_ol.normalize_code(e.get('종목코드')) == code and e.get('구분') == word
-                            and int(e.get('주문수량') or 0) == qty
-                            and e.get('주문번호') not in claimed
-                            and self._time_matches(it['ts'], e.get('주문시간'), e.get('체결일자'))):
-                        found = (e.get('주문번호', ''), 'reconcile:execution')
-                        break
+            try:
+                ord_dt = datetime.datetime.fromisoformat(it['ts']).strftime('%Y%m%d')
+                execs = self.get_executions_for_code(code, ord_dt=ord_dt) or []
+            except Exception:
+                logger.exception("불확실 주문 대조: get_executions_for_code 실패")
+                execs, execs_ok = [], False
+            for e in execs:
+                ono = e.get('주문번호')
+                if (ono and ono not in claimed
+                        and _ol.normalize_code(e.get('종목코드')) == code and e.get('구분') == word
+                        and int(e.get('주문수량') or 0) == qty
+                        and self._price_matches(it, exec_price=e.get('체결단가'))
+                        and self._time_matches(it['ts'], e.get('주문시간'), e.get('체결일자'))):
+                    found.setdefault(ono, 'reconcile:execution')
+            cands[iid] = found
+            execs_ok_by[iid] = execs_ok
 
-            if not found and balance_ok and it.get('prior_qty') is not None:
-                cur = int((balance.get(code) or {}).get('보유수량') or 0)
-                delta = cur - int(it['prior_qty'])
-                if delta == (qty if side == 'BUY' else -qty):
-                    found = ('', 'reconcile:balance')
-
-            if found:
-                ledger.mark_confirmed(iid, order_no=found[0], source=found[1])
-                if found[0]:
-                    claimed.add(found[0])
-                outcome[iid] = 'CONFIRMED'
-                logger.warning(f"불확실 주문 대조 일치 → CONFIRMED, latch 해제: {code} {side} {qty}주 "
-                               f"intent={iid} order_no={found[0]} via {found[1]}")
-            elif orders_ok and execs_ok and balance_ok:
-                outcome[iid] = 'NOT_FOUND'   # latch 유지 (자동 해제 금지)
+        # 2단계: 유일 후보만 확정. 같은 주문번호를 둘 이상의 intent 가 후보로 삼으면 모두 모호.
+        share = {}
+        for iid, found in cands.items():
+            for ono in found:
+                share[ono] = share.get(ono, 0) + 1
+        for it in pending:
+            iid, code, side, qty = it['intent_id'], it['code'], it['side'], int(it['qty'])
+            if iid == _ol.CORRUPT_BLOCKER_ID:
+                outcome[iid] = 'INCONCLUSIVE'
+                continue
+            found = cands[iid]
+            if len(found) == 1 and share[next(iter(found))] == 1:
+                ono, src = next(iter(found.items()))
+                if ledger.mark_confirmed(iid, order_no=ono, source=src):
+                    claimed.add(ono)
+                    outcome[iid] = 'CONFIRMED'
+                    logger.warning(f"불확실 주문 대조 일치(유일 후보) → CONFIRMED, latch 해제: {code} {side} {qty}주 "
+                                   f"intent={iid} order_no={ono} via {src}")
+                else:
+                    outcome[iid] = 'INCONCLUSIVE'
+            elif found:
+                outcome[iid] = 'AMBIGUOUS'      # latch 유지
+                logger.error(f"불확실 주문 대조: 복수/공유 후보 {sorted(found)} → latch 유지 intent={iid}")
+            elif orders_ok and execs_ok_by[iid]:
+                outcome[iid] = 'NOT_FOUND'      # latch 유지 (자동 해제 금지)
             else:
                 outcome[iid] = 'INCONCLUSIVE'
         return outcome
-
-    def clear_uncertain(self, intent_id, by=''):
-        """운영자 명시 해제. (ok, message) 반환. 권한 검증은 호출자(텔레그램 핸들러)가 수행한다."""
-        intent_id = str(intent_id or '').strip()
-        ledger = self._get_order_ledger()
-        it = ledger.get(intent_id)
-        if not it:
-            return False, f'intent {intent_id} 를 찾을 수 없습니다'
-        if it['state'] not in _ol.LATCH_STATES:
-            return False, f"intent {intent_id} 는 이미 {it['state']} 상태입니다"
-        if not ledger.clear(intent_id, by=by, note='manual /clear_uncertain'):
-            return False, f'intent {intent_id} 해제 기록에 실패했습니다 (latch 유지)'
-        logger.warning(f"불확실 주문 수동 해제: intent={intent_id} {it['code']} {it['side']} {it['qty']}주 by={by}")
-        return True, f"intent {intent_id} ({it['code']} {it['side']} {it['qty']}주) latch 해제됨"
 
     def get_order(self, cont_yn='N', max_loops=200, max_retries=3, retry_delay=0.5):
         """
