@@ -68,6 +68,30 @@ def log_rsi_debug(symbol, stage, payload):
     except Exception:
         logger.info("RSI_DEBUG (fallback): %s %s", symbol, stage)
 
+def _resolve_shadow_capital() -> float:
+    """Shadow 신호 수량 산정용 가상 기준 금액(원장 아님)을 해석한다.
+
+    우선순위: `SHADOW_INITIAL_CAPITAL` → `INITIAL_CAPITAL`(백테스트 초기자본과 동일).
+    값이 없거나 0/음수/비숫자이면 실주문으로 폴백하지 않고 안전하게 실패한다.
+    """
+    raw = os.getenv('SHADOW_INITIAL_CAPITAL')
+    source = 'SHADOW_INITIAL_CAPITAL'
+    if raw is None or str(raw).strip() == '':
+        raw = os.getenv('INITIAL_CAPITAL')
+        source = 'INITIAL_CAPITAL'
+    if raw is None or str(raw).strip() == '':
+        raise ValueError(
+            "SHADOW_MODE=1 이지만 SHADOW_INITIAL_CAPITAL(또는 INITIAL_CAPITAL)가 설정되지 않았습니다"
+        )
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{source} 값이 숫자가 아닙니다: {raw!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{source} 값은 0보다 큰 유한 수여야 합니다: {raw!r}")
+    return value
+
+
 class RSIStrategy(threading.Thread):
     # 전략 상수 정의 (백테스트 최적화 반영: 2026-01-01)
     MAX_HOLDINGS = 10  # 최대 보유 종목 수
@@ -145,12 +169,20 @@ class RSIStrategy(threading.Thread):
         # SHADOW_MODE=1 또는 DRY_RUN=1 이면 매수/매도 send_order 호출을 스킵하고 로그+CSV로만 기록
         shadow_flag = os.getenv('SHADOW_MODE', os.getenv('DRY_RUN', '0'))
         self.shadow_mode = str(shadow_flag).lower() in ('1', 'true', 'yes')
+        self._shadow_startup_lock = self.shadow_mode
+        # 가상 기준 예산: Signal Shadow의 수량 산정 기준일 뿐, 가상 예수금 원장이 아니다.
+        # 실계좌 self.deposit은 건드리지 않으며, 누락/오류 시 안전하게 기동 실패한다.
+        self.shadow_budget_basis = None
         # 섀도우 신호는 (KST 날짜, 종목코드, action) 당 1회만 알림/기록한다.
         # 재시작 직후 당일 신호가 다시 쏟아지지 않도록 CSV 이력을 프리로드한다.
         self._shadow_signal_date = None
         self._shadow_signal_keys = set()
         if self.shadow_mode:
-            logger.warning("섀도우 모드 활성화: SHADOW_MODE=1 — 실주문 차단, 신호 관찰만 수행")
+            self.shadow_budget_basis = _resolve_shadow_capital()
+            logger.warning(
+                "섀도우 모드 활성화: SHADOW_MODE=1 — 실주문 차단, 가상 기준 예산=%.0f원 (수량 산정 기준)",
+                self.shadow_budget_basis,
+            )
             try:
                 self._shadow_signal_date = get_korea_time().strftime('%Y-%m-%d')
                 self._shadow_signal_keys = trade_logger.load_shadow_keys(self._shadow_signal_date)
@@ -477,7 +509,10 @@ class RSIStrategy(threading.Thread):
         """
         # 보호된(자동 적용 금지) 환경변수: 엔트리/포지션/리스크 관련 핵심 파라미터
         # 두 가지 표기 변형(밑줄 포함/미포함)을 허용하되 중복 항목은 제거합니다.
-        protected = {"RSI_BUY_THRESHOLD", "PRICE_DROP_THRESHOLD", "CASH_RESERVE_RATIO", "ENABLE_STOP_LOSS"}
+        protected = {
+            "RSI_BUY_THRESHOLD", "PRICE_DROP_THRESHOLD", "CASH_RESERVE_RATIO",
+            "ENABLE_STOP_LOSS", "SHADOW_MODE", "DRY_RUN",
+        }
         # 참고: `RSI_SELL_THRESHOLD`는 현재 런타임에서 조정 가능하도록 허용되어 있습니다.
         # 이유: 매도(종결) 기준을 조정하면 기존 포지션의 진입 조건이 바뀌지 않아
         # 포지션 규모(진입 빈도)에 미치는 영향이 상대적으로 작다고 판단했기 때문입니다.
@@ -493,9 +528,6 @@ class RSIStrategy(threading.Thread):
                 try:
                     if ku == 'ALLOW_KIWOOM_CALLS':
                         self.allow_kiwoom_calls = str(new).lower() in ('1', 'true', 'yes')
-                        applied.append(ku)
-                    elif ku in ('SHADOW_MODE', 'DRY_RUN'):
-                        self.shadow_mode = str(new).lower() in ('1', 'true', 'yes')
                         applied.append(ku)
                     elif ku == 'RSI_METHOD':
                         rm = str(new).strip().lower()
@@ -578,9 +610,16 @@ class RSIStrategy(threading.Thread):
         이 함수는 승인이 난 후 `EnvApprover`가 호출합니다.
         """
         applied = []
+        ignored = []
         try:
             for k, (_old, new) in changed.items():
                 ku = k.upper()
+                if ku in ('SHADOW_MODE', 'DRY_RUN'):
+                    # 승인을 받아도 프로세스 시작 시 Shadow로 고정된 보호는 해제하지 않는다.
+                    # 실주문 전환은 SHADOW_MODE=0으로 프로세스를 재시작해야 한다.
+                    logger.warning("보호 설정 변경 거부(재시작 필요): %s=%s", ku, new)
+                    ignored.append(ku)
+                    continue
                 try:
                     if ku == 'RSI_BUY_THRESHOLD':
                         self.RSI_BUY_THRESHOLD = float(new)
@@ -611,6 +650,11 @@ class RSIStrategy(threading.Thread):
                 logger.info("Applied sensitive env updates: %s", applied)
                 try:
                     self._queue_or_send("민감 설정 승인 적용: " + ", ".join(applied))
+                except Exception:
+                    pass
+            if ignored:
+                try:
+                    self._queue_or_send("보호 설정 변경 거부(재시작 필요): " + ", ".join(ignored))
                 except Exception:
                     pass
         except Exception:
@@ -2700,8 +2744,18 @@ class RSIStrategy(threading.Thread):
                 return
 
             # (5)주문에 사용할 금액 계산 (현금 20% 보유 전략 적용)
+            # Shadow 모드에서는 실계좌 예수금 대신 가상 기준 자본으로 수량을 산정한다.
+            # 가상 기준 자본은 Signal Shadow의 수량 산정 기준이며 가상 예수금 원장이 아니다.
+            shadow_active = getattr(self, 'shadow_mode', False)
+            if shadow_active:
+                budget_basis = getattr(self, 'shadow_budget_basis', None)
+                if budget_basis is None or budget_basis <= 0:
+                    logger.error("SHADOW_MODE: 가상 기준 자본이 유효하지 않아 매수 신호를 기록하지 않습니다")
+                    return
+            else:
+                budget_basis = self.deposit
             # 전체 예수금의 80%만 투자에 사용 (백테스트 최적화 결과 반영)
-            investable_deposit = self.deposit * (1 - self.CASH_RESERVE_RATIO)
+            investable_deposit = budget_basis * (1 - self.CASH_RESERVE_RATIO)
             budget = investable_deposit / (self.MAX_HOLDINGS - (self.get_balance_count() + self.get_buy_order_count()))
 
             bid = self._get_order_price(
@@ -2718,7 +2772,7 @@ class RSIStrategy(threading.Thread):
             # 단일 종목 비중 캡(MAX_POSITION_RATIO)을 적용하여 주문 수량을 제한
             try:
                 base_qty = math.floor(budget / bid)
-                cap_qty = math.floor((self.deposit * self.MAX_POSITION_RATIO) / bid)
+                cap_qty = math.floor((budget_basis * self.MAX_POSITION_RATIO) / bid)
                 # cap_qty가 0이면 캡으로 인해 매수 불가
                 if cap_qty < 1:
                     logger.info("단일 종목 비중 캡으로 매수 보류: cap_qty=0, cap_ratio=%.4f", self.MAX_POSITION_RATIO)
@@ -2738,8 +2792,11 @@ class RSIStrategy(threading.Thread):
             estimated_cost = math.floor(amount * self.BUY_FEE_RATE)
             total_cost = estimated_cost - amount
             
-            if self.deposit < estimated_cost:
-                logger.warning("예수금 부족: deposit=%d, estimated_cost=%d", self.deposit, estimated_cost)
+            if budget_basis < estimated_cost:
+                if shadow_active:
+                    logger.warning("섀도우 가상 기준 예산 부족: basis=%d, estimated_cost=%d", budget_basis, estimated_cost)
+                else:
+                    logger.warning("예수금 부족: deposit=%d, estimated_cost=%d", self.deposit, estimated_cost)
                 return
 
             # (9)섀도우 모드: 실주문 차단, 신호만 기록 (예수금 차감 없음)

@@ -25,8 +25,8 @@ if __name__ == '__main__':
     from util import shutdown
 
     # 이제 import 시점에 로거를 얻는 모듈들을 임포트합니다
-    from api.Kiwoom import Kiwoom
-    from strategy.RSIStrategy import RSIStrategy
+    from api.Kiwoom import Kiwoom, enable_shadow_process_lock
+    from strategy.RSIStrategy import RSIStrategy, _resolve_shadow_capital
 
     # 환경변수에서 거래 모드를 가져옵니다 (기본값: mock)
     mode = os.environ.get('KIWOOM_MODE', 'mock').lower()
@@ -59,7 +59,15 @@ if __name__ == '__main__':
     shadow_flag = os.environ.get('SHADOW_MODE', os.environ.get('DRY_RUN', '0'))
     shadow_mode = str(shadow_flag).lower() in ('1', 'true', 'yes')
     if shadow_mode:
-        print("👁 SHADOW MODE: 실주문 차단 — 매수/매도 신호는 로그+CSV로만 기록됩니다.")
+        # 가상 기준 자본 누락/오류 시 API 인증조차 하지 않고 안전하게 종료
+        try:
+            shadow_basis = _resolve_shadow_capital()
+        except ValueError as e:
+            print(f"Error: SHADOW_MODE 설정 오류: {e}")
+            sys.exit(2)
+        # 프로세스 단위 킬스위치 고정: EnvWatcher/os.environ 변경으로 실주문이 재개되지 않음
+        enable_shadow_process_lock()
+        print(f"👁 SHADOW MODE: 실주문 차단(프로세스 고정) — 가상 기준 자본 {shadow_basis:,.0f}원, 신호는 로그+CSV로만 기록됩니다.")
     if not is_mock:
         print("⚠️  WARNING: Running in REAL trading mode! Real money is at risk.")
         if not args.yes:

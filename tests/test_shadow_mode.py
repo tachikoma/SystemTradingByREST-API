@@ -95,6 +95,8 @@ def make_shadow_strategy(**overrides):
     s = RSIStrategy.__new__(RSIStrategy)
     s.kiwoom = FakeKiwoom()
     s.shadow_mode = True
+    s._shadow_startup_lock = True
+    s.shadow_budget_basis = 10_000_000
     s.pause_new_buys = False
     s.universe_map = {}
     s.universe = {}
@@ -350,3 +352,128 @@ def test_send_order_passes_through_when_shadow_disabled(monkeypatch):
     assert called == [1]
     assert result["success"] is True
     assert result["order_no"] == "12345"
+
+
+def _setup_valid_buy_signal(s, monkeypatch, bid: int = 70_000):
+    """유효한 매수 신호(RSI<3, 2일 -6%, close>MA200)를 구성한다."""
+    import util.time_helper as time_helper
+
+    s.kiwoom.universe_realtime_transaction_info = {
+        "005930": {"(최우선)매수호가": bid, "현재가": bid}
+    }
+    s.universe = {
+        "005930": {
+            "code_name": "테스트종목",
+            "close_count": 250,
+            "ma_latest": {"ma20": 100.0, "ma60": 100.0, "ma200": 80.0},
+        }
+    }
+    df = _FakeFrame(
+        [
+            {"close": 100.0, "RSI(2)": 50.0},
+            {"close": 100.0, "RSI(2)": 50.0},
+            {"close": 94.0, "RSI(2)": 2.0},
+        ]
+    )
+    monkeypatch.setattr(s, "calculate_rsi", lambda code: (df, 94.0))
+    monkeypatch.setattr(time_helper, "is_buy_window_open", lambda: True)
+    monkeypatch.setattr(time_helper, "is_morning_buy_fallback_window", lambda: False)
+
+
+def test_shadow_buy_with_zero_real_deposit_records_signal(monkeypatch):
+    """실계좌 예수금 0원에서도 가상 기준 자본으로 수량 산정 후 SHADOW 신호를 기록한다."""
+    s = make_shadow_strategy(deposit=0, shadow_budget_basis=10_000_000)
+    _setup_valid_buy_signal(s, monkeypatch, bid=70_000)
+
+    logged = []
+    monkeypatch.setattr(trade_logger, "log_trade", lambda **kw: logged.append(kw))
+
+    assert s.check_buy_signal_and_order("005930") is True
+    assert len(logged) == 1
+    # budget = 10M * 0.8 / 10 = 800k, cap = 10M * 0.20 = 2M → min=800k → 11주
+    assert logged[0]["order_no"] == "SHADOW"
+    assert logged[0]["action"] == "BUY"
+    assert logged[0]["quantity"] == 11
+    assert logged[0]["price"] == 70_000
+    # 실계좌 예수금은 불변
+    assert s.deposit == 0
+    assert any("SHADOW 매수 신호 (주문 미전송)" in m for m in s.sent_messages)
+
+
+def test_resolve_shadow_capital_precedence_and_fail_safe(monkeypatch):
+    from strategy.RSIStrategy import _resolve_shadow_capital
+
+    monkeypatch.setenv("INITIAL_CAPITAL", "10000000")
+    monkeypatch.delenv("SHADOW_INITIAL_CAPITAL", raising=False)
+    assert _resolve_shadow_capital() == 10_000_000
+
+    monkeypatch.setenv("SHADOW_INITIAL_CAPITAL", "5000000")
+    assert _resolve_shadow_capital() == 5_000_000
+
+    for bad in ("", "abc", "0", "-100", "nan", "inf"):
+        monkeypatch.setenv("SHADOW_INITIAL_CAPITAL", bad)
+        monkeypatch.setenv("INITIAL_CAPITAL", bad)
+        with pytest.raises(ValueError):
+            _resolve_shadow_capital()
+
+    monkeypatch.delenv("SHADOW_INITIAL_CAPITAL", raising=False)
+    monkeypatch.delenv("INITIAL_CAPITAL", raising=False)
+    with pytest.raises(ValueError):
+        _resolve_shadow_capital()
+
+
+def test_shadow_runtime_protection_cannot_be_disabled(monkeypatch):
+    import api.Kiwoom as kiwoom_module
+    from util.env_reloader import _is_sensitive_key
+
+    assert _is_sensitive_key("SHADOW_MODE") is True
+    assert _is_sensitive_key("DRY_RUN") is True
+
+    s = make_shadow_strategy()
+    s.apply_env_updates({"SHADOW_MODE": ("1", "0")})
+    s.apply_sensitive_updates({"SHADOW_MODE": ("1", "0")})
+    assert s.shadow_mode is True
+
+    # 프로세스 단위 킬스위치: os.environ이 바뀌어도 send_order는 차단된다
+    monkeypatch.setattr(kiwoom_module, "_SHADOW_PROCESS_LOCK", False)
+    kiwoom_module.enable_shadow_process_lock()
+    monkeypatch.setenv("SHADOW_MODE", "0")
+    monkeypatch.delenv("DRY_RUN", raising=False)
+    assert kiwoom_module._shadow_mode_enabled() is True
+
+    client = kiwoom_module.Kiwoom.__new__(kiwoom_module.Kiwoom)
+    client.mock = False
+    client.order = {}
+    called = []
+    monkeypatch.setattr(client, "_request", lambda *a, **k: (called.append(1), ({}, None))[1])
+    result = client.send_order("rq", "1001", 0, "005930", 1, 70_000, "00")
+    assert result["shadow_blocked"] is True
+    assert called == []
+
+
+def test_non_shadow_buy_path_unchanged(monkeypatch):
+    """비Shadow 경로는 기존과 동일하게 실주문을 전송하고 예수금을 차감한다."""
+    s = make_shadow_strategy(
+        shadow_mode=False, _shadow_startup_lock=False,
+        shadow_budget_basis=None, deposit=10_000_000,
+    )
+    _setup_valid_buy_signal(s, monkeypatch, bid=70_000)
+
+    calls = []
+    monkeypatch.setattr(
+        s.kiwoom, "send_order",
+        lambda *args: (calls.append(args), {"success": True, "order_no": "ORD123"})[1],
+    )
+    logged = []
+    monkeypatch.setattr(trade_logger, "log_trade", lambda **kw: logged.append(kw))
+
+    s.check_buy_signal_and_order("005930")
+    assert len(calls) == 1
+    assert calls[0][0] == "send_buy_order"
+    assert calls[0][4] == 11
+    assert calls[0][5] == 70_000
+    assert logged[0]["order_no"] == "ORD123"
+    import math
+
+    assert s.deposit == 10_000_000 - math.floor(70_000 * 11 * s.BUY_FEE_RATE)
+

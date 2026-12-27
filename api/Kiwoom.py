@@ -25,11 +25,27 @@ RATE_LIMIT_MSG = "허용된 요청 개수를 초과하였습니다"
 logger = get_logger('kiwoom')
 
 
-def _shadow_mode_enabled() -> bool:
-    """SHADOW_MODE(또는 구 별칭 DRY_RUN) 활성 여부를 호출 시점에 판정한다.
+# Shadow로 시작한 프로세스에서는 환경변수만으로 전역 킬스위치가 해제되지 않도록 고정한다.
+_SHADOW_PROCESS_LOCK = False
 
-    환경변수를 매 호출마다 읽으므로 EnvWatcher를 통한 런타임 토글도 즉시 반영된다.
+
+def enable_shadow_process_lock() -> None:
+    """프로세스 수명 동안 API 전역 킬스위치를 영구 활성화한다.
+
+    main.py가 SHADOW_MODE로 기동될 때 한 번 호출하며, 이후 .env/EnvWatcher/직접
+    os.environ 변경으로는 실주문 전송이 재개되지 않는다. 해제는 프로세스 재시작 필요.
     """
+    global _SHADOW_PROCESS_LOCK
+    _SHADOW_PROCESS_LOCK = True
+
+
+def _shadow_mode_enabled() -> bool:
+    """SHADOW_MODE(또는 구 별칭 DRY_RUN) 활성 여부를 판정한다.
+
+    프로세스 시작 시 Shadow로 고정된 경우 항상 True를 반환한다.
+    """
+    if _SHADOW_PROCESS_LOCK:
+        return True
     flag = os.environ.get('SHADOW_MODE', os.environ.get('DRY_RUN', '0'))
     return str(flag).lower() in ('1', 'true', 'yes')
 
