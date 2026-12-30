@@ -16,6 +16,9 @@ from util import trade_logger
 
 logger = get_logger(__name__)
 
+# 섀도우 신호 중복 확인 → CSV 기록 → 키 확정 구간의 동시 호출 직렬화
+_SHADOW_RECORD_LOCK = threading.Lock()
+
 import html
 
 import numpy as np
@@ -67,6 +70,30 @@ def log_rsi_debug(symbol, stage, payload):
         logger.info("RSI_DEBUG: %s", json.dumps(out, default=str, ensure_ascii=False))
     except Exception:
         logger.info("RSI_DEBUG (fallback): %s %s", symbol, stage)
+
+def _resolve_shadow_capital() -> float:
+    """Shadow 신호 수량 산정용 가상 기준 금액(원장 아님)을 해석한다.
+
+    우선순위: `SHADOW_INITIAL_CAPITAL` → `INITIAL_CAPITAL`(백테스트 초기자본과 동일).
+    값이 없거나 0/음수/비숫자이면 실주문으로 폴백하지 않고 안전하게 실패한다.
+    """
+    raw = os.getenv('SHADOW_INITIAL_CAPITAL')
+    source = 'SHADOW_INITIAL_CAPITAL'
+    if raw is None or str(raw).strip() == '':
+        raw = os.getenv('INITIAL_CAPITAL')
+        source = 'INITIAL_CAPITAL'
+    if raw is None or str(raw).strip() == '':
+        raise ValueError(
+            "SHADOW_MODE=1 이지만 SHADOW_INITIAL_CAPITAL(또는 INITIAL_CAPITAL)가 설정되지 않았습니다"
+        )
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValueError(f"{source} 값이 숫자가 아닙니다: {raw!r}") from None
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{source} 값은 0보다 큰 유한 수여야 합니다: {raw!r}")
+    return value
+
 
 class RSIStrategy(threading.Thread):
     # 전략 상수 정의 (백테스트 최적화 반영: 2026-01-01)
@@ -141,6 +168,33 @@ class RSIStrategy(threading.Thread):
         self._buy_pause_log_date = None
         if self.pause_new_buys:
             logger.warning("신규 매수 중단 모드 활성화: RSI_PAUSE_NEW_BUYS=1")
+        # 섀도우 모드: 실계좌 연결 상태에서 실주문을 차단하고 신호만 관찰
+        # SHADOW_MODE=1 또는 DRY_RUN=1 이면 매수/매도 send_order 호출을 스킵하고 로그+CSV로만 기록
+        shadow_flag = os.getenv('SHADOW_MODE', os.getenv('DRY_RUN', '0'))
+        self.shadow_mode = str(shadow_flag).lower() in ('1', 'true', 'yes')
+        # 가상 기준 예산: Signal Shadow의 수량 산정 기준일 뿐, 가상 예수금 원장이 아니다.
+        # 실계좌 self.deposit은 건드리지 않으며, 누락/오류 시 안전하게 기동 실패한다.
+        self.shadow_budget_basis = None
+        # 섀도우 신호는 (KST 날짜, 종목코드, action) 당 1회만 알림/기록한다.
+        # 재시작 직후 당일 신호가 다시 쏟아지지 않도록 CSV 이력을 프리로드한다.
+        self._shadow_signal_date = None
+        self._shadow_signal_keys = set()
+        if self.shadow_mode:
+            self.shadow_budget_basis = _resolve_shadow_capital()
+            logger.warning(
+                "섀도우 모드 활성화: SHADOW_MODE=1 — 실주문 차단, 가상 기준 예산=%.0f원 (수량 산정 기준)",
+                self.shadow_budget_basis,
+            )
+            try:
+                self._shadow_signal_date = get_korea_time().strftime('%Y-%m-%d')
+                self._shadow_signal_keys = trade_logger.load_shadow_keys(self._shadow_signal_date)
+                if self._shadow_signal_keys:
+                    logger.info(
+                        "섀도우 신호 이력 프리로드: %d건 (당일 중복 알림 방지)",
+                        len(self._shadow_signal_keys),
+                    )
+            except Exception as e:
+                logger.warning("섀도우 신호 이력 프리로드 실패 (무시): %s", e)
         # 긴급 청산 자동 모드(운영 안전장치)
         self.enable_emergency_liquidation = str(os.getenv('RSI_EMERGENCY_LIQUIDATION_ENABLED', '0')).lower() in ('1', 'true', 'yes')
         try:
@@ -457,7 +511,10 @@ class RSIStrategy(threading.Thread):
         """
         # 보호된(자동 적용 금지) 환경변수: 엔트리/포지션/리스크 관련 핵심 파라미터
         # 두 가지 표기 변형(밑줄 포함/미포함)을 허용하되 중복 항목은 제거합니다.
-        protected = {"RSI_BUY_THRESHOLD", "PRICE_DROP_THRESHOLD", "CASH_RESERVE_RATIO", "ENABLE_STOP_LOSS"}
+        protected = {
+            "RSI_BUY_THRESHOLD", "PRICE_DROP_THRESHOLD", "CASH_RESERVE_RATIO",
+            "ENABLE_STOP_LOSS", "SHADOW_MODE", "DRY_RUN",
+        }
         # 참고: `RSI_SELL_THRESHOLD`는 현재 런타임에서 조정 가능하도록 허용되어 있습니다.
         # 이유: 매도(종결) 기준을 조정하면 기존 포지션의 진입 조건이 바뀌지 않아
         # 포지션 규모(진입 빈도)에 미치는 영향이 상대적으로 작다고 판단했기 때문입니다.
@@ -555,9 +612,16 @@ class RSIStrategy(threading.Thread):
         이 함수는 승인이 난 후 `EnvApprover`가 호출합니다.
         """
         applied = []
+        ignored = []
         try:
             for k, (_old, new) in changed.items():
                 ku = k.upper()
+                if ku in ('SHADOW_MODE', 'DRY_RUN'):
+                    # 승인을 받아도 프로세스 시작 시 Shadow로 고정된 보호는 해제하지 않는다.
+                    # 실주문 전환은 SHADOW_MODE=0으로 프로세스를 재시작해야 한다.
+                    logger.warning("보호 설정 변경 거부(재시작 필요): %s=%s", ku, new)
+                    ignored.append(ku)
+                    continue
                 try:
                     if ku == 'RSI_BUY_THRESHOLD':
                         self.RSI_BUY_THRESHOLD = float(new)
@@ -588,6 +652,11 @@ class RSIStrategy(threading.Thread):
                 logger.info("Applied sensitive env updates: %s", applied)
                 try:
                     self._queue_or_send("민감 설정 승인 적용: " + ", ".join(applied))
+                except Exception:
+                    pass
+            if ignored:
+                try:
+                    self._queue_or_send("보호 설정 변경 거부(재시작 필요): " + ", ".join(ignored))
                 except Exception:
                     pass
         except Exception:
@@ -1651,7 +1720,16 @@ class RSIStrategy(threading.Thread):
                 try:
                     code_name = holding_info[code].get('code_name', 'N/A')
                     quantity = self.kiwoom.balance[code]['보유수량']
-                    
+
+                    # 섀도우 모드에서는 청산 주문도 보내지 않는다 (전역 킬스위치의 1차 방어선)
+                    if getattr(self, 'shadow_mode', False):
+                        logger.warning(
+                            "SHADOW_MODE: 유니버스 제외 종목 청산 차단: %s(%s) %d주",
+                            code_name, code, quantity,
+                        )
+                        self.universe[code] = holding_info[code]
+                        continue
+
                     logger.info("청산 주문: %s(%s) %d주", code_name, code, quantity)
                     
                     # 시장가 매도 (order_classification='03')
@@ -2237,6 +2315,57 @@ class RSIStrategy(threading.Thread):
             logger.error("매도 신호 확인 중 예상치 못한 오류 (%s): %s", code, e)
             return False
 
+    def _shadow_get_keys(self):
+        """당일 섀도우 신호 키 집합을 반환한다(날짜가 바뀌면 초기화).
+
+        시간 조회 실패 시에는 날짜 초기화를 건너뛰고 기존 키 집합을 유지한다.
+        """
+        try:
+            today = get_korea_time().strftime('%Y-%m-%d')
+        except Exception:
+            today = getattr(self, '_shadow_signal_date', None)
+
+        if today is not None and getattr(self, '_shadow_signal_date', None) != today:
+            self._shadow_signal_date = today
+            self._shadow_signal_keys = set()
+
+        keys = getattr(self, '_shadow_signal_keys', None)
+        if keys is None:
+            keys = set()
+            self._shadow_signal_keys = keys
+        return keys
+
+    def _shadow_is_recorded(self, code, action):
+        """CSV 기록 확정 여부를 조회한다(키를 추가하지 않음)."""
+        return (code, action) in self._shadow_get_keys()
+
+    def _shadow_confirm_recorded(self, code, action):
+        """CSV 기록 성공 후에만 중복 방지 키를 확정한다."""
+        self._shadow_get_keys().add((code, action))
+
+    def _shadow_should_record(self, code, action):
+        """섀도우 신호를 오늘 첫 발화에만 기록/알림할지 판단한다.
+
+        키는 (KST 날짜, 종목코드, action)이며 날짜가 바뀌면 자동으로 초기화된다.
+        CSV 기록 성공 여부를 확인해야 하는 실제 발화 경로에서는
+        `_shadow_is_recorded` / `_shadow_confirm_recorded`를 사용한다.
+
+        Returns:
+            bool: True면 기록 대상(당일 첫 신호), False면 중복 신호
+        """
+        try:
+            get_korea_time()
+        except Exception:
+            # 시간 조회 실패 시 기록 누락을 막기 위해 항상 기록 허용
+            return True
+
+        keys = self._shadow_get_keys()
+        key = (code, action)
+        if key in keys:
+            return False
+        keys.add(key)
+        return True
+
     @notify_on_exception(fallback_return=None)
     def order_sell(self, code, quantity=None, sell_reason=None):
         """매도 주문 접수 함수"""
@@ -2272,6 +2401,56 @@ class RSIStrategy(threading.Thread):
             previous_sell_reason = self._last_sell_reason
             if sell_reason:
                 self._last_sell_reason = sell_reason
+
+            # 섀도우 모드: 실주문 차단, 신호만 기록 (예수금 차감 없음)
+            if getattr(self, 'shadow_mode', False):
+                sell_amount = quantity * ask
+                estimated_proceeds = math.floor(sell_amount / self.SELL_FEE_RATE)
+                total_fee = sell_amount - estimated_proceeds
+                purchase_price = self.kiwoom.balance[code].get('매입가', 0)
+                purchase_amount = purchase_price * quantity
+                estimated_profit = estimated_proceeds - purchase_amount
+                estimated_profit_rate = (estimated_profit / purchase_amount * 100) if purchase_amount > 0 else 0.0
+                shadow_msg = "👁 <b>SHADOW 매도 신호 (주문 미전송)</b>\n종목: {}\n수량: {}주\n가격: {:,}원\n예상수령: {:,}원 (수수료+세금: {:,}원)\n예상수익률: {:.2f}%\n사유: {}".format(
+                    display, quantity, ask, estimated_proceeds, total_fee, estimated_profit_rate, self._last_sell_reason)
+                with _SHADOW_RECORD_LOCK:
+                    if self._shadow_is_recorded(code, 'SELL'):
+                        logger.debug("SHADOW_MODE: 중복 매도 신호 기록 생략: %s", display)
+                        self._last_sell_reason = previous_sell_reason
+                        return
+                    recorded = None
+                    try:
+                        recorded = trade_logger.log_trade(
+                            mode='mock' if self.kiwoom.mock else 'real',
+                            action='SELL',
+                            code=code,
+                            name=name or code,
+                            price=ask,
+                            quantity=quantity,
+                            fee=total_fee,
+                            net_amount=estimated_proceeds,
+                            purchase_price=purchase_price,
+                            profit=estimated_profit,
+                            profit_rate=estimated_profit_rate,
+                            sell_reason=self._last_sell_reason,
+                            order_no='SHADOW',
+                        )
+                    except Exception as e:
+                        recorded = False
+                        logger.warning("SHADOW_MODE: 매도 CSV 기록 예외 (재시도 대상): %s — %s", display, e)
+                    if recorded is False:
+                        logger.warning("SHADOW_MODE: 매도 CSV 기록 실패로 신호 미확정 (다음 평가에서 재시도): %s", display)
+                        self._last_sell_reason = previous_sell_reason
+                        return
+                    self._shadow_confirm_recorded(code, 'SELL')
+                    logger.warning("SHADOW_MODE: 실매도 차단, 신호 기록: %s %d주 @%d원 (사유=%s)",
+                                   display, quantity, ask, self._last_sell_reason)
+                    try:
+                        self._queue_or_send(shadow_msg)
+                    except Exception as e:
+                        logger.warning("SHADOW_MODE: 매도 알림 전송 실패 (CSV 기록 유지): %s", e)
+                self._last_sell_reason = previous_sell_reason
+                return
 
             order_result = self.kiwoom.send_order('send_sell_order', '1001', 1, code, quantity, ask, '00')
 
@@ -2600,8 +2779,18 @@ class RSIStrategy(threading.Thread):
                 return
 
             # (5)주문에 사용할 금액 계산 (현금 20% 보유 전략 적용)
+            # Shadow 모드에서는 실계좌 예수금 대신 가상 기준 자본으로 수량을 산정한다.
+            # 가상 기준 자본은 Signal Shadow의 수량 산정 기준이며 가상 예수금 원장이 아니다.
+            shadow_active = getattr(self, 'shadow_mode', False)
+            if shadow_active:
+                budget_basis = getattr(self, 'shadow_budget_basis', None)
+                if budget_basis is None or budget_basis <= 0:
+                    logger.error("SHADOW_MODE: 가상 기준 자본이 유효하지 않아 매수 신호를 기록하지 않습니다")
+                    return
+            else:
+                budget_basis = self.deposit
             # 전체 예수금의 80%만 투자에 사용 (백테스트 최적화 결과 반영)
-            investable_deposit = self.deposit * (1 - self.CASH_RESERVE_RATIO)
+            investable_deposit = budget_basis * (1 - self.CASH_RESERVE_RATIO)
             budget = investable_deposit / (self.MAX_HOLDINGS - (self.get_balance_count() + self.get_buy_order_count()))
 
             bid = self._get_order_price(
@@ -2618,7 +2807,7 @@ class RSIStrategy(threading.Thread):
             # 단일 종목 비중 캡(MAX_POSITION_RATIO)을 적용하여 주문 수량을 제한
             try:
                 base_qty = math.floor(budget / bid)
-                cap_qty = math.floor((self.deposit * self.MAX_POSITION_RATIO) / bid)
+                cap_qty = math.floor((budget_basis * self.MAX_POSITION_RATIO) / bid)
                 # cap_qty가 0이면 캡으로 인해 매수 불가
                 if cap_qty < 1:
                     logger.info("단일 종목 비중 캡으로 매수 보류: cap_qty=0, cap_ratio=%.4f", self.MAX_POSITION_RATIO)
@@ -2638,11 +2827,51 @@ class RSIStrategy(threading.Thread):
             estimated_cost = math.floor(amount * self.BUY_FEE_RATE)
             total_cost = estimated_cost - amount
             
-            if self.deposit < estimated_cost:
-                logger.warning("예수금 부족: deposit=%d, estimated_cost=%d", self.deposit, estimated_cost)
+            if budget_basis < estimated_cost:
+                if shadow_active:
+                    logger.warning("섀도우 가상 기준 예산 부족: basis=%d, estimated_cost=%d", budget_basis, estimated_cost)
+                else:
+                    logger.warning("예수금 부족: deposit=%d, estimated_cost=%d", self.deposit, estimated_cost)
                 return
 
-            # (9)계산을 바탕으로 지정가 매수 주문 접수
+            # (9)섀도우 모드: 실주문 차단, 신호만 기록 (예수금 차감 없음)
+            if getattr(self, 'shadow_mode', False):
+                name = self.resolve_stock_name(code)
+                display = f"{name}({code})" if name else code
+                shadow_msg = "👁 <b>SHADOW 매수 신호 (주문 미전송)</b>\n종목: {}\n수량: {}주\n가격: {:,}원\n예상비용(수수료+세금): {:,}원".format(
+                    display, quantity, bid, total_cost)
+                with _SHADOW_RECORD_LOCK:
+                    if self._shadow_is_recorded(code, 'BUY'):
+                        logger.debug("SHADOW_MODE: 중복 매수 신호 기록 생략: %s", display)
+                        return True
+                    recorded = None
+                    try:
+                        recorded = trade_logger.log_trade(
+                            mode='mock' if self.kiwoom.mock else 'real',
+                            action='BUY',
+                            code=code,
+                            name=name or code,
+                            price=bid,
+                            quantity=quantity,
+                            fee=total_cost,
+                            net_amount=estimated_cost,
+                            order_no='SHADOW',
+                        )
+                    except Exception as e:
+                        recorded = False
+                        logger.warning("SHADOW_MODE: 매수 CSV 기록 예외 (재시도 대상): %s — %s", display, e)
+                    if recorded is False:
+                        logger.warning("SHADOW_MODE: 매수 CSV 기록 실패로 신호 미확정 (다음 평가에서 재시도): %s", display)
+                        return False
+                    self._shadow_confirm_recorded(code, 'BUY')
+                    logger.warning("SHADOW_MODE: 실매수 차단, 신호 기록: %s %d주 @%d원", display, quantity, bid)
+                    try:
+                        self._queue_or_send(shadow_msg)
+                    except Exception as e:
+                        logger.warning("SHADOW_MODE: 매수 알림 전송 실패 (CSV 기록 유지): %s", e)
+                return True
+
+            # (10)계산을 바탕으로 지정가 매수 주문 접수
             order_result = self.kiwoom.send_order('send_buy_order', '1001', 0, code, quantity, bid, '00')
 
             # 주문 성공 시에만 예수금 차감 (딕셔너리 형식)

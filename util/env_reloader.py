@@ -40,6 +40,9 @@ def _is_sensitive_key(key: str) -> bool:
         'PRICE_DROP_THRESHOLD',
         'CASH_RESERVE_RATIO',
         'ENABLE_STOP_LOSS',
+        # 실주문 전환은 os.environ 직접 갱신으로 절대 허용하지 않는다(재시작/승인 필요)
+        'SHADOW_MODE',
+        'DRY_RUN',
     )
     if k in protected_strategy_keys:
         return True

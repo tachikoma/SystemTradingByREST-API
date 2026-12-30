@@ -25,8 +25,8 @@ if __name__ == '__main__':
     from util import shutdown
 
     # 이제 import 시점에 로거를 얻는 모듈들을 임포트합니다
-    from api.Kiwoom import Kiwoom
-    from strategy.RSIStrategy import RSIStrategy
+    from api.Kiwoom import Kiwoom, enable_shadow_process_lock
+    from strategy.RSIStrategy import RSIStrategy, _resolve_shadow_capital
 
     # 환경변수에서 거래 모드를 가져옵니다 (기본값: mock)
     mode = os.environ.get('KIWOOM_MODE', 'mock').lower()
@@ -56,6 +56,18 @@ if __name__ == '__main__':
         sys.exit(1)
     
     print(f"🚀 Starting System Trading in {mode_name} mode...")
+    shadow_flag = os.environ.get('SHADOW_MODE', os.environ.get('DRY_RUN', '0'))
+    shadow_mode = str(shadow_flag).lower() in ('1', 'true', 'yes')
+    if shadow_mode:
+        # 가상 기준 자본 누락/오류 시 API 인증조차 하지 않고 안전하게 종료
+        try:
+            shadow_basis = _resolve_shadow_capital()
+        except ValueError as e:
+            print(f"Error: SHADOW_MODE 설정 오류: {e}")
+            sys.exit(2)
+        # 프로세스 단위 킬스위치 고정: EnvWatcher/os.environ 변경으로 실주문이 재개되지 않음
+        enable_shadow_process_lock()
+        print(f"👁 SHADOW MODE: 실주문 차단(프로세스 고정) — 가상 기준 자본 {shadow_basis:,.0f}원, 신호는 로그+CSV로만 기록됩니다.")
     if not is_mock:
         print("⚠️  WARNING: Running in REAL trading mode! Real money is at risk.")
         if not args.yes:
@@ -106,11 +118,19 @@ if __name__ == '__main__':
                 logger.exception("Failed to apply non-sensitive env changes")
 
         # 민감 변경: 자동 적용 대신 승인 요청을 생성하고 텔레그램으로 승인/거부를 받습니다.
+        # 동일 봇 토큰을 다른 인스턴스(클론)와 공유하면 getUpdates 폴링이 충돌(409)하므로,
+        # ENV_APPROVER_ENABLED=0 으로 한쪽의 승인 폴링을 끌 수 있습니다.
+        # 끈 쪽은 민감 변경 시 수동 재시작이 필요합니다.
+        approver_enabled = str(os.environ.get('ENV_APPROVER_ENABLED', '1')).lower() in ('1', 'true', 'yes')
         try:
             from util.env_approver import EnvApprover
-            approver = EnvApprover(apply_callback=getattr(rsi_strategy, 'apply_sensitive_updates', None))
-            approver.start()
-            shutdown.register_cleanup(lambda: approver.stop())
+            approver = None
+            if approver_enabled:
+                approver = EnvApprover(apply_callback=getattr(rsi_strategy, 'apply_sensitive_updates', None))
+                approver.start()
+                shutdown.register_cleanup(lambda: approver.stop())
+            else:
+                logger.warning("EnvApprover 비활성화됨(ENV_APPROVER_ENABLED=0): 민감 변경은 수동 재시작 필요")
         except Exception:
             approver = None
 
@@ -121,7 +141,7 @@ if __name__ == '__main__':
                     rid = approver.create_request(changed)
                     logger.info(f"민감한 환경변수 변경 요청 생성: {rid} (승인 필요)")
                 else:
-                    msg = "민감한 .env 변경이 감지되었습니다. approver 미구성 - 수동 확인 또는 프로세스 재시작이 필요합니다:\n" + ", ".join([f"{k}" for k in changed.keys()])
+                    msg = "민감한 .env 변경이 감지되었습니다. 승인 폴링 비활성화(ENV_APPROVER_ENABLED=0) 또는 approver 미구성 - 수동 확인 후 프로세스 재시작이 필요합니다:\n" + ", ".join([f"{k}" for k in changed.keys()])
                     try:
                         send_message(msg)
                     except Exception:
