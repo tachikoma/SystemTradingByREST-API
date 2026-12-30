@@ -155,6 +155,9 @@ class RSIStrategy(threading.Thread):
         
         # Universe 재구성 관련 변수
         self.last_universe_update = get_korea_time()
+        self.last_universe_attempt = None
+        self.last_universe_error = None
+        self.universe_fallback_active = False
         self.UNIVERSE_UPDATE_DAYS = 30  # 30일마다 재구성
         self.UNIVERSE_EMPTY_RETRY_SEC = 600  # 유니버스가 비었을 때 장중 재시도 간격(초)
         self.universe_updated_today = False
@@ -1113,6 +1116,40 @@ class RSIStrategy(threading.Thread):
         except Exception as e:
             logger.warning("MA200 스킵 일일 리포트 전송 실패: %s", e)
 
+    def _log_universe_status(self, label: str):
+        """유니버스 생성일·데이터 기준일·마지막 갱신 시도·실패 원인을 구분해 기록한다."""
+        created_at = getattr(self, 'last_universe_update', None)
+        created_days = (get_korea_time().date() - created_at.date()).days if created_at else None
+        data_date = None
+        try:
+            from util.make_up_universe import DB_DIR
+            from pathlib import Path as _Path
+            candidates = [
+                _Path(DB_DIR) / name for name in (
+                    'all_stocks_canonical.parquet', 'all_stocks_kiwoom.parquet',
+                    'all_stocks_naver.parquet', 'universe.parquet',
+                )
+            ]
+            existing = [p for p in candidates if p.exists()]
+            if existing:
+                latest_mtime = max(p.stat().st_mtime for p in existing)
+                data_date = datetime.datetime.fromtimestamp(
+                    latest_mtime, tz=ZoneInfo("Asia/Seoul")
+                ).strftime('%Y-%m-%d %H:%M')
+        except Exception:
+            pass
+        attempt = getattr(self, 'last_universe_attempt', None)
+        logger.info(
+            "Universe 상태(%s): 생성일=%s(%s일 전), 데이터 기준일=%s, 마지막 갱신 시도=%s, 실패 원인=%s, 캐시 폴백=%s",
+            label,
+            created_at.strftime('%Y-%m-%d %H:%M') if created_at else 'Unknown',
+            created_days if created_days is not None else 'Unknown',
+            data_date or 'Unknown',
+            attempt.strftime('%Y-%m-%d %H:%M') if attempt else '없음',
+            getattr(self, 'last_universe_error', None) or '없음',
+            getattr(self, 'universe_fallback_active', False),
+        )
+
     @notify_on_exception(fallback_return=None)
     def check_and_get_universe(self, force_update=False):
         """유니버스가 존재하는지 확인하고 없으면 생성하는 함수
@@ -1132,6 +1169,7 @@ class RSIStrategy(threading.Thread):
             else:
                 logger.info("Universe table does not exist. Creating new universe.")
             
+            self.last_universe_attempt = get_korea_time()
             try:
                 # 스마트 유니버스 생성: 장 종료 후면 API로 당일 데이터 갱신, 장 중이면 크롤링
                 universe_list = get_universe(
@@ -1144,13 +1182,17 @@ class RSIStrategy(threading.Thread):
                     raise Exception("Universe 생성 결과가 비어 있습니다. (기존 유니버스를 유지합니다)")
             except Exception as e:
                 error_msg = f"Universe 생성 실패: {e}"
+                self.last_universe_error = str(e)
+                self.universe_fallback_active = True
                 logger.error(error_msg)
-                self._queue_or_send(f"❌ Universe 생성 실패\n{html.escape(str(e))}")
+                self._log_universe_status('갱신 실패')
                 
-                # 기존 universe 테이블이 있으면 로드하여 계속 사용
+                # 기존 universe 테이블이 있으면 로드하여 계속 사용 (정상 갱신으로 표시하지 않음)
                 if table_exists:
-                    logger.warning("기존 Universe를 계속 사용합니다.")
-                    self._queue_or_send("⚠️ 기존 Universe를 계속 사용합니다.")
+                    logger.warning("⚠️ Universe 갱신 실패 — 기존 캐시 폴백 유지 (원인: %s)", e)
+                    self._queue_or_send(
+                        f"⚠️ Universe 갱신 실패 — 기존 캐시 폴백 유지\n원인: {html.escape(str(e))}"
+                    )
                     # 기존 universe 로드 (아래 else 블록 로직 사용)
                     sql = "select * from universe"
                     cur = execute_sql(self.strategy_name, sql)
@@ -1232,8 +1274,11 @@ class RSIStrategy(threading.Thread):
             
             # Universe 생성 시간을 메모리에 저장 (DB의 created_at과 동기화)
             self.last_universe_update = get_korea_time()
+            self.last_universe_error = None
+            self.universe_fallback_active = False
             logger.info("Created and loaded universe with %d items (created_at: %s)", 
                        len(self.universe), now)
+            self._log_universe_status('갱신 성공')
         else:
             # 기존 universe 테이블이 있으면 DB에서 로드
             sql = "select * from universe"
@@ -1531,11 +1576,21 @@ class RSIStrategy(threading.Thread):
                         
                         try:
                             self.update_universe_with_holdings()
-                            self.last_universe_update = now
                             self.universe_updated_today = True
-                            
-                            logger.info("✅ Universe 재구성 완료 (종목 수: %d)", len(self.universe))
-                            self._queue_or_send(f"✅ Universe 재구성 완료\n종목 수: {len(self.universe)}")
+
+                            if getattr(self, 'universe_fallback_active', False):
+                                logger.warning(
+                                    "⚠️ Universe 재구성 실패 — 기존 캐시 폴백 유지 (종목 수: %d, 원인=%s)",
+                                    len(self.universe), getattr(self, 'last_universe_error', None),
+                                )
+                                self._queue_or_send(
+                                    f"⚠️ Universe 재구성 실패 — 기존 캐시 폴백 유지\n"
+                                    f"종목 수: {len(self.universe)}\n원인: {getattr(self, 'last_universe_error', None)}"
+                                )
+                            else:
+                                self.last_universe_update = now
+                                logger.info("✅ Universe 재구성 완료 (종목 수: %d)", len(self.universe))
+                                self._queue_or_send(f"✅ Universe 재구성 완료\n종목 수: {len(self.universe)}")
                         except Exception as update_error:
                             logger.error("Universe 재구성 실패: %s", update_error)
                             self._queue_or_send(f"❌ Universe 재구성 실패\n{update_error}", parse_mode=None)
@@ -1707,6 +1762,13 @@ class RSIStrategy(threading.Thread):
         
         # 새로운 universe 생성 (force_update=True)
         self.check_and_get_universe(force_update=True)
+        if getattr(self, 'universe_fallback_active', False):
+            logger.warning(
+                "⚠️ Universe 재구성 실패로 기존 캐시 유지 (청산 판단 보류, 원인=%s)",
+                getattr(self, 'last_universe_error', None),
+            )
+            # 폴백 상태에서는 제외 종목 청산 로직을 실행하지 않는다(실계좌 보호).
+            return
         
         # 새 universe에 없는 보유 종목 찾기
         codes_to_liquidate = holding_codes - set(self.universe.keys())

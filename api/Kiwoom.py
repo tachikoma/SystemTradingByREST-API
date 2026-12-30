@@ -19,6 +19,39 @@ from util.db_helper import upsert_purchase_date, delete_purchase_date, get_purch
 
 # Kiwoom API 응답에서 사용되는 요청 한도 초과 메시지 키워드
 RATE_LIMIT_MSG = "허용된 요청 개수를 초과하였습니다"
+# return_code=7: 서비스 처리 오류(하위 코드 1631/1632 등). 의미를 단정하지 않고
+# 짧은 시간만 동일 종목 재호출을 억제하며 영구 제외하거나 일괄 재시도하지 않는다.
+SERVICE_ERROR_CODE = 7
+SERVICE_ERROR_SUBCODES = ("1631", "1632")
+SOFT_ERROR_TTL_SEC = 1800
+
+
+def _is_rate_limit_response(res_data) -> bool:
+    return (
+        isinstance(res_data, dict)
+        and res_data.get("return_code") == 5
+        and RATE_LIMIT_MSG in str(res_data.get("return_msg", ""))
+    )
+
+
+def _is_service_error_response(res_data) -> bool:
+    if not isinstance(res_data, dict) or res_data.get("return_code") != SERVICE_ERROR_CODE:
+        return False
+    msg = str(res_data.get("return_msg", ""))
+    return (
+        "서비스를 처리하는 중에 오류가 발생했습니다" in msg
+        or any(sub in msg for sub in SERVICE_ERROR_SUBCODES)
+    )
+
+
+def _summarize_api_error(res_data) -> str:
+    if not isinstance(res_data, dict):
+        return "응답 없음"
+    rc = res_data.get("return_code")
+    msg = res_data.get("return_msg")
+    if rc is not None or msg:
+        return f"return_code={rc}, return_msg={msg}"
+    return "빈/예상치 못한 응답"
 
 # 참고: 로깅 설정은 애플리케이션(`main.py`)에서 환경변수 로드 후 초기화해야 합니다.
 # 모듈 임포트 시점에 `configure_logging()`을 호출하면 초기화 순서가 불명확해질 수 있으므로 지양합니다.
@@ -183,7 +216,30 @@ class Kiwoom:
             logger.error(f"HTTP request exception for {url}: {e}")
             return None, {}
 
+    def _get_soft_error_cache(self):
+        """비재시도 API 오류의 단기 억제 캐시 {(api_id, code): 만료 시각}."""
+        cache = getattr(self, '_soft_error_cache_map', None)
+        if cache is None:
+            cache = {}
+            self._soft_error_cache_map = cache
+        return cache
 
+    def _soft_error_suppressed(self, api_id, code) -> bool:
+        cache = self._get_soft_error_cache()
+        until = cache.get((api_id, code))
+        if until is None:
+            return False
+        if get_korea_time().timestamp() < until:
+            return True
+        cache.pop((api_id, code), None)
+        return False
+
+    def _suppress_soft_error(self, api_id, code, reason: str) -> None:
+        self._get_soft_error_cache()[(api_id, code)] = get_korea_time().timestamp() + SOFT_ERROR_TTL_SEC
+        logger.warning(
+            "API 조회 일시 억제: api_id=%s code=%s 사유=%s (%d초, 영구 제외 아님, 기존 캐시 유지)",
+            api_id, code, reason, SOFT_ERROR_TTL_SEC,
+        )
 
     def get_code_list_by_market(self, market_type, max_retries=3, retry_delay=0.5):
         """
@@ -234,22 +290,26 @@ class Kiwoom:
         api_id = "ka10100"
         params = {"stk_cd": code}
 
+        if self._soft_error_suppressed(api_id, code):
+            return None
+
         for attempt in range(max_retries):
             res_data, res_headers = self._request(path=path, api_id=api_id, params=params, method="POST")
             if res_data and isinstance(res_data, dict) and "name" in res_data:
                 return res_data["name"]
             # 리밋 초과 조건에만 재시도
-            if (
-                res_data is not None and
-                isinstance(res_data, dict) and
-                "return_code" in res_data and
-                res_data["return_code"] == 5 and
-                RATE_LIMIT_MSG in res_data.get("return_msg", "")
-            ):
+            if _is_rate_limit_response(res_data):
                 logger.warning(f"API rate limit exceeded (attempt {attempt+1}), retrying after {retry_delay}s...")
                 time.sleep(retry_delay)
                 continue
-            # 기타 실패는 즉시 종료
+            # 서비스 처리 오류(코드 7) 등 비재시도 응답: 중복 ERROR 없이 단기 억제
+            if _is_service_error_response(res_data):
+                self._suppress_soft_error(api_id, code, _summarize_api_error(res_data))
+                return None
+            if isinstance(res_data, dict) and res_data.get("return_code") not in (None, 0):
+                logger.warning(f"종목명 조회 거부: code={code}, {_summarize_api_error(res_data)}")
+                return None
+            # 예상치 못한 일시적 실패만 기존 경고/ERROR 경로 유지
             logger.warning(f"Failed to retrieve stock name for code {code} or unexpected response format: {res_data}")
             break
         logger.error(f"All retries failed for code {code}.")
@@ -288,11 +348,18 @@ class Kiwoom:
         api_id = "ka10001"
         params = {"stk_cd": code}
 
+        if self._soft_error_suppressed(api_id, code):
+            return None
+
         for attempt in range(max_retries):
             res_data, res_headers = self._request(path=path, api_id=api_id, params=params, method="POST")
             
             # 성공: stk_cd 키가 있으면 데이터 변환하여 반환
             if res_data and isinstance(res_data, dict) and "stk_cd" in res_data:
+                # 빈 종목코드/빈 필드는 데이터 부재로 간주해 재시도하지 않는다.
+                if not str(res_data.get('stk_cd') or '').strip():
+                    self._suppress_soft_error(api_id, code, '빈 종목코드/데이터 부재')
+                    return None
                 # API 응답 형식을 표준 형식으로 변환
                 # 어제 로그 기준: 'stk_cd', 'stk_nm', 'cur_prc', 'trde_qty', 'flu_rt', 'for_exh_rt', 'mac' 등
                 try:
@@ -327,23 +394,24 @@ class Kiwoom:
                         'for_exh_rt': res_data.get('for_exh_rt', '0').replace('+', '')
                     }
                 except (ValueError, TypeError) as e:
-                    logger.warning(f"Failed to parse stock info for {code}: {e}")
-                    # 파싱 실패 시에도 원본 데이터 반환 시도
-                    pass
+                    self._suppress_soft_error(api_id, code, f'종목 정보 필드 파싱 실패({e})')
+                    return None
             
             # Rate limit 체크 및 재시도
-            if (
-                res_data is not None and
-                isinstance(res_data, dict) and
-                "return_code" in res_data and
-                res_data.get("return_code") == 5 and
-                RATE_LIMIT_MSG in res_data.get("return_msg", "")
-            ):
+            if _is_rate_limit_response(res_data):
                 logger.warning(f"API rate limit exceeded for {code} (attempt {attempt+1}), retrying after {retry_delay}s...")
                 time.sleep(retry_delay)
                 continue
-            
-            # 기타 실패
+
+            # 서비스 처리 오류(코드 7) 등 비재시도 응답: 중복 ERROR 없이 단기 억제
+            if _is_service_error_response(res_data):
+                self._suppress_soft_error(api_id, code, _summarize_api_error(res_data))
+                return None
+            if isinstance(res_data, dict) and res_data.get("return_code") not in (None, 0):
+                logger.warning(f"종목 정보 조회 거부: code={code}, {_summarize_api_error(res_data)}")
+                return None
+
+            # 예상치 못한 일시적 실패만 기존 경고/ERROR 경로 유지
             logger.warning(f"Failed to retrieve stock info for {code}: {res_data}")
             break
         

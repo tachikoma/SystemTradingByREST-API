@@ -32,6 +32,21 @@ logger = get_logger(__name__)
 
 # Universe 최소 종목 수 (빈 결과/비정상 데이터로 기존 유니버스를 덮어쓰는 것을 방지)
 MIN_UNIVERSE_SIZE = 10
+REQUIRED_UNIVERSE_COLS = ['거래량', '거래대금', '시가총액', '등락률', '외국인비율', '종목명', '종목코드', '시장구분']
+
+
+def _validate_universe_source(df, source_label: str):
+    """유니버스 원천 DataFrame의 빈 결과·필수 컬럼 누락을 검증한다.
+
+    누락 데이터를 임의의 0이나 NaN으로 채워 정상 처리하지 않는다.
+    실패 시 명확한 예외를 던져 호출 측이 기존 유니버스/캐시로 폴백하도록 유도한다.
+    """
+    if df is None or len(df) == 0:
+        raise ValueError(f"{source_label} 결과가 비어 있습니다(0행). 기존 데이터를 유지합니다.")
+    missing = [c for c in REQUIRED_UNIVERSE_COLS if c not in df.columns]
+    if missing:
+        raise ValueError(f"{source_label} 필수 컬럼 누락: {', '.join(missing)}. 기존 데이터를 유지합니다.")
+    return df
 
 
 ETF_NAME_PREFIXES = (
@@ -959,16 +974,22 @@ def execute_crawler(output_file='all_stocks_naver.parquet'):
     # 합친 데이터프레임의 index 번호를 새로 매김
     df_total.reset_index(inplace=True, drop=True)
 
-    # 전체 크롤링 결과를 Parquet로 저장
+    # 전체 크롤링 결과를 Parquet로 저장 (빈/희소 결과는 기존 캐시를 덮어쓰지 않음)
     out_path = output_file if os.path.isabs(output_file) else os.path.join(DB_DIR, output_file)
-    try:
-        df_total.to_parquet(out_path, index=True)
+    if len(df_total) < MIN_UNIVERSE_SIZE:
+        logger.warning(
+            f"크롤링 유효 종목 {len(df_total)}개 < 최소 기준 {MIN_UNIVERSE_SIZE}개: "
+            f"빈 결과를 캐시에 저장하지 않습니다. ({Path(out_path).resolve()})"
+        )
+    else:
         try:
-            logger.info(f"크롤링 결과 저장: {Path(out_path).resolve()}")
-        except Exception:
-            pass
-    except Exception as e:
-        logger.error(f"크롤링 결과 Parquet 저장 실패: {e}")
+            df_total.to_parquet(out_path, index=True)
+            try:
+                logger.info(f"크롤링 결과 저장: {Path(out_path).resolve()}")
+            except Exception:
+                pass
+        except Exception as e:
+            logger.error(f"크롤링 결과 Parquet 저장 실패: {e}")
 
     # 크롤링 결과를 반환
     return df_total
@@ -1112,12 +1133,9 @@ def get_universe(
             logger.info(f"오늘 생성된 {all_stock_cache_path} 파일을 사용합니다. (생성 시간: {file_mod_time.strftime('%H:%M:%S')})")
             print(f"오늘 생성된 {all_stock_cache_path} 파일을 사용합니다.")
             try:
-                df = pd.read_parquet(all_stock_cache_path)
-                # 읽어온 Parquet에 필수 컬럼이 없는 경우 NaN 컬럼으로 보완
-                required_cols = ['거래량', '거래대금', '시가총액', '등락률', '외국인비율', '종목명', '종목코드', '시장구분']
-                for rc in required_cols:
-                    if rc not in df.columns:
-                        df[rc] = np.nan
+                df = _validate_universe_source(
+                    pd.read_parquet(all_stock_cache_path), f"네이버 캐시({Path(all_stock_cache_path).name})"
+                )
                 # 네이버 캐시로부터 읽은 데이터는 정규화 후(옵션) canonical로 저장할 수 있습니다.
                 try:
                     save_canonical = str(os.getenv('SAVE_CANONICAL', '1')).lower() in ('1', 'true', 'yes')
@@ -1150,6 +1168,8 @@ def get_universe(
         
         try:
             df = execute_crawler(all_stock_cache_file)
+            # 빈 결과或部分 실패(필수 컬럼 누락)는 정상 원천으로 취급하지 않고 캐시로 폴백한다.
+            _validate_universe_source(df, '네이버 크롤링')
             # 크롤링으로 수집한 결과는 정규화(및 SAVE_CANONICAL 옵션에 따라 canonical 저장)를 수행합니다.
             try:
                 save_canonical = str(os.getenv('SAVE_CANONICAL', '1')).lower() in ('1', 'true', 'yes')
@@ -1162,7 +1182,7 @@ def get_universe(
             logger.warning(f"크롤링 실패: {e}. 캐시 파일을 확인합니다...")
             cached_df = _try_load_cache()
             if cached_df is not None:
-                logger.info(f"✅ 캐시 파일 사용: {len(cached_df)}개 종목")
+                logger.warning(f"⚠️ 크롤링 실패로 캐시 폴백 사용: {len(cached_df)}개 종목 (원인: {e})")
                 df = cached_df
             else:
                 logger.error(f"크롤링 실패이고 사용 가능한 캐시도 없습니다.")
@@ -1217,11 +1237,8 @@ def _try_load_cache():
                 except Exception:
                     logger.info(f"캐시 파일 읽음: {cache_file} (수정시간 없음)")
 
-                # 보장: 필터링에서 기대하는 컬럼들이 없으면 NaN 컬럼을 추가하여 KeyError 방지
-                required_cols = ['거래량', '거래대금', '시가총액', '등락률', '외국인비율', '종목명', '종목코드', '시장구분']
-                for rc in required_cols:
-                    if rc not in df.columns:
-                        df[rc] = np.nan
+                # 필수 컬럼이 누락된 캐시는 0/NaN으로 보완하지 않고 다음 소스로 넘어간다.
+                _validate_universe_source(df, f"캐시 {cache_file}")
                 # 캐시에서 읽은 데이터는 단위 정규화 옵션에 따라 canonical로 저장될 수 있음
                 try:
                     save_canonical = str(os.getenv('SAVE_CANONICAL', '1')).lower() in ('1', 'true', 'yes')
@@ -1257,6 +1274,10 @@ def _filter_and_create_universe(
         universe_output_file: Parquet 출력 파일 경로
         etf_policy_overrides: ETF 정책 오버라이드 딕셔너리
     """
+    # 빈 결과/필수 컬럼 누락은 KeyError('거래량') 대신 명확한 실패로 처리해
+    # 호출 측이 기존 유니버스를 보존하도록 유도한다.
+    _validate_universe_source(df, '유니버스 입력')
+
     # 데이터 정제
     mapping = {',': '', 'N/A': '0', '%': ''}
     df.replace(mapping, regex=True, inplace=True)

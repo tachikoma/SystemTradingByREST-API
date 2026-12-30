@@ -169,3 +169,5 @@ cache/
 
 # 유니버스 빈 결과 가드 테스트 (test*.py 패턴 예외)
 !tests/test_universe_empty_guard.py
+# 유니버스 안정성/API 오류 분류 테스트 (test*.py 패턴 예외)
+!tests/test_universe_stability.py
