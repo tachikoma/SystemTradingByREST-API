@@ -1,0 +1,1471 @@
+{
+  "phase": "is",
+  "start_month": "201702",
+  "end_month": "202212",
+  "perms": 200,
+  "seed": 20261230,
+  "null_gross_analytic": -0.009611,
+  "gate": "IS PASS: IC>=0.02, NWt>=2.0, IC>0>=60%, gross_excess>0, net>0, perm_p<0.01 (Bonferroni 0.05/5)",
+  "results": {
+    "lvol": {
+      "candidate": "lvol",
+      "months": 71,
+      "ic_months": 71,
+      "ic_mean": 0.16195,
+      "ic_nw_t": 9.566,
+      "ic_pos_ratio": 0.8451,
+      "top10_mean_monthly_net": -0.006187,
+      "top10_compound_net": -0.431744,
+      "null_mean_of_means": -0.016485,
+      "null_p05": -0.025502,
+      "null_p95": -0.006817,
+      "perm_p_one_sided": 0.02985,
+      "per_month": [
+        {
+          "month": "201702",
+          "signal_date": "20170131",
+          "entry_date": "20170201",
+          "exit_date": "20170302",
+          "risk_on": false,
+          "n_eligible": 234,
+          "ic": 0.41276,
+          "top10_net": 0.038712
+        },
+        {
+          "month": "201703",
+          "signal_date": "20170228",
+          "entry_date": "20170302",
+          "exit_date": "20170403",
+          "risk_on": false,
+          "n_eligible": 226,
+          "ic": 0.22012,
+          "top10_net": -0.000443
+        },
+        {
+          "month": "201704",
+          "signal_date": "20170331",
+          "entry_date": "20170403",
+          "exit_date": "20170502",
+          "risk_on": false,
+          "n_eligible": 224,
+          "ic": 0.33951,
+          "top10_net": 0.04497
+        },
+        {
+          "month": "201705",
+          "signal_date": "20170428",
+          "entry_date": "20170502",
+          "exit_date": "20170601",
+          "risk_on": false,
+          "n_eligible": 227,
+          "ic": 0.3166,
+          "top10_net": 0.111191
+        },
+        {
+          "month": "201706",
+          "signal_date": "20170531",
+          "entry_date": "20170601",
+          "exit_date": "20170703",
+          "risk_on": true,
+          "n_eligible": 234,
+          "ic": 0.32364,
+          "top10_net": -0.016791
+        },
+        {
+          "month": "201707",
+          "signal_date": "20170630",
+          "entry_date": "20170703",
+          "exit_date": "20170801",
+          "risk_on": true,
+          "n_eligible": 237,
+          "ic": 0.31294,
+          "top10_net": 0.035645
+        },
+        {
+          "month": "201708",
+          "signal_date": "20170731",
+          "entry_date": "20170801",
+          "exit_date": "20170901",
+          "risk_on": false,
+          "n_eligible": 229,
+          "ic": -0.07382,
+          "top10_net": -0.036587
+        },
+        {
+          "month": "201709",
+          "signal_date": "20170831",
+          "entry_date": "20170901",
+          "exit_date": "20171010",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": 0.28952,
+          "top10_net": -0.078174
+        },
+        {
+          "month": "201710",
+          "signal_date": "20170929",
+          "entry_date": "20171010",
+          "exit_date": "20171101",
+          "risk_on": false,
+          "n_eligible": 232,
+          "ic": 0.09833,
+          "top10_net": 0.013751
+        },
+        {
+          "month": "201711",
+          "signal_date": "20171031",
+          "entry_date": "20171101",
+          "exit_date": "20171201",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": -0.13632,
+          "top10_net": 0.045876
+        },
+        {
+          "month": "201712",
+          "signal_date": "20171130",
+          "entry_date": "20171201",
+          "exit_date": "20180102",
+          "risk_on": false,
+          "n_eligible": 232,
+          "ic": 0.13281,
+          "top10_net": 0.004338
+        },
+        {
+          "month": "201801",
+          "signal_date": "20171228",
+          "entry_date": "20180102",
+          "exit_date": "20180201",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": -0.20025,
+          "top10_net": 0.03308
+        },
+        {
+          "month": "201802",
+          "signal_date": "20180131",
+          "entry_date": "20180201",
+          "exit_date": "20180302",
+          "risk_on": true,
+          "n_eligible": 239,
+          "ic": 0.28663,
+          "top10_net": 0.016589
+        },
+        {
+          "month": "201803",
+          "signal_date": "20180228",
+          "entry_date": "20180302",
+          "exit_date": "20180402",
+          "risk_on": true,
+          "n_eligible": 234,
+          "ic": 0.11147,
+          "top10_net": 0.000304
+        },
+        {
+          "month": "201804",
+          "signal_date": "20180330",
+          "entry_date": "20180402",
+          "exit_date": "20180502",
+          "risk_on": true,
+          "n_eligible": 229,
+          "ic": 0.13718,
+          "top10_net": 0.0302
+        },
+        {
+          "month": "201805",
+          "signal_date": "20180430",
+          "entry_date": "20180502",
+          "exit_date": "20180601",
+          "risk_on": true,
+          "n_eligible": 238,
+          "ic": 0.15117,
+          "top10_net": -0.019431
+        },
+        {
+          "month": "201806",
+          "signal_date": "20180531",
+          "entry_date": "20180601",
+          "exit_date": "20180702",
+          "risk_on": true,
+          "n_eligible": 237,
+          "ic": 0.51665,
+          "top10_net": -0.075209
+        },
+        {
+          "month": "201807",
+          "signal_date": "20180629",
+          "entry_date": "20180702",
+          "exit_date": "20180801",
+          "risk_on": false,
+          "n_eligible": 236,
+          "ic": 0.16937,
+          "top10_net": 0.004151
+        },
+        {
+          "month": "201808",
+          "signal_date": "20180731",
+          "entry_date": "20180801",
+          "exit_date": "20180903",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": -0.0859,
+          "top10_net": -0.030608
+        },
+        {
+          "month": "201809",
+          "signal_date": "20180831",
+          "entry_date": "20180903",
+          "exit_date": "20181001",
+          "risk_on": false,
+          "n_eligible": 228,
+          "ic": 0.14729,
+          "top10_net": 0.035043
+        },
+        {
+          "month": "201810",
+          "signal_date": "20180928",
+          "entry_date": "20181001",
+          "exit_date": "20181101",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.3314,
+          "top10_net": -0.161248
+        },
+        {
+          "month": "201811",
+          "signal_date": "20181031",
+          "entry_date": "20181101",
+          "exit_date": "20181203",
+          "risk_on": false,
+          "n_eligible": 228,
+          "ic": 0.09426,
+          "top10_net": 0.094378
+        },
+        {
+          "month": "201812",
+          "signal_date": "20181130",
+          "entry_date": "20181203",
+          "exit_date": "20190102",
+          "risk_on": false,
+          "n_eligible": 216,
+          "ic": 0.24056,
+          "top10_net": -0.017194
+        },
+        {
+          "month": "201901",
+          "signal_date": "20181228",
+          "entry_date": "20190102",
+          "exit_date": "20190201",
+          "risk_on": false,
+          "n_eligible": 222,
+          "ic": -0.14129,
+          "top10_net": 0.032677
+        },
+        {
+          "month": "201902",
+          "signal_date": "20190131",
+          "entry_date": "20190201",
+          "exit_date": "20190304",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.38872,
+          "top10_net": 0.015917
+        },
+        {
+          "month": "201903",
+          "signal_date": "20190228",
+          "entry_date": "20190304",
+          "exit_date": "20190401",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": -0.05256,
+          "top10_net": -0.037436
+        },
+        {
+          "month": "201904",
+          "signal_date": "20190329",
+          "entry_date": "20190401",
+          "exit_date": "20190502",
+          "risk_on": true,
+          "n_eligible": 218,
+          "ic": 0.15994,
+          "top10_net": -0.006235
+        },
+        {
+          "month": "201905",
+          "signal_date": "20190430",
+          "entry_date": "20190502",
+          "exit_date": "20190603",
+          "risk_on": true,
+          "n_eligible": 224,
+          "ic": -0.04411,
+          "top10_net": -0.056494
+        },
+        {
+          "month": "201906",
+          "signal_date": "20190531",
+          "entry_date": "20190603",
+          "exit_date": "20190701",
+          "risk_on": false,
+          "n_eligible": 226,
+          "ic": 0.13225,
+          "top10_net": 0.039178
+        },
+        {
+          "month": "201907",
+          "signal_date": "20190628",
+          "entry_date": "20190701",
+          "exit_date": "20190801",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.03199,
+          "top10_net": -0.119034
+        },
+        {
+          "month": "201908",
+          "signal_date": "20190731",
+          "entry_date": "20190801",
+          "exit_date": "20190902",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": -0.02257,
+          "top10_net": -0.015605
+        },
+        {
+          "month": "201909",
+          "signal_date": "20190830",
+          "entry_date": "20190902",
+          "exit_date": "20191001",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.3138,
+          "top10_net": 0.057085
+        },
+        {
+          "month": "201910",
+          "signal_date": "20190930",
+          "entry_date": "20191001",
+          "exit_date": "20191101",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.1188,
+          "top10_net": 0.005558
+        },
+        {
+          "month": "201911",
+          "signal_date": "20191031",
+          "entry_date": "20191101",
+          "exit_date": "20191202",
+          "risk_on": false,
+          "n_eligible": 224,
+          "ic": 0.28812,
+          "top10_net": -0.013238
+        },
+        {
+          "month": "201912",
+          "signal_date": "20191129",
+          "entry_date": "20191202",
+          "exit_date": "20200102",
+          "risk_on": false,
+          "n_eligible": 224,
+          "ic": 0.1809,
+          "top10_net": -0.001036
+        },
+        {
+          "month": "202001",
+          "signal_date": "20191230",
+          "entry_date": "20200102",
+          "exit_date": "20200203",
+          "risk_on": true,
+          "n_eligible": 225,
+          "ic": 0.21632,
+          "top10_net": -0.110957
+        },
+        {
+          "month": "202002",
+          "signal_date": "20200131",
+          "entry_date": "20200203",
+          "exit_date": "20200302",
+          "risk_on": false,
+          "n_eligible": 234,
+          "ic": 0.16028,
+          "top10_net": -0.102778
+        },
+        {
+          "month": "202003",
+          "signal_date": "20200228",
+          "entry_date": "20200302",
+          "exit_date": "20200401",
+          "risk_on": false,
+          "n_eligible": 229,
+          "ic": -0.11802,
+          "top10_net": -0.122643
+        },
+        {
+          "month": "202004",
+          "signal_date": "20200331",
+          "entry_date": "20200401",
+          "exit_date": "20200504",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.32871,
+          "top10_net": 0.061595
+        },
+        {
+          "month": "202005",
+          "signal_date": "20200429",
+          "entry_date": "20200504",
+          "exit_date": "20200601",
+          "risk_on": false,
+          "n_eligible": 238,
+          "ic": 0.07142,
+          "top10_net": 0.084451
+        },
+        {
+          "month": "202006",
+          "signal_date": "20200529",
+          "entry_date": "20200601",
+          "exit_date": "20200701",
+          "risk_on": true,
+          "n_eligible": 228,
+          "ic": 0.14214,
+          "top10_net": 0.022996
+        },
+        {
+          "month": "202007",
+          "signal_date": "20200630",
+          "entry_date": "20200701",
+          "exit_date": "20200803",
+          "risk_on": true,
+          "n_eligible": 231,
+          "ic": 0.00118,
+          "top10_net": 0.030638
+        },
+        {
+          "month": "202008",
+          "signal_date": "20200731",
+          "entry_date": "20200803",
+          "exit_date": "20200901",
+          "risk_on": true,
+          "n_eligible": 233,
+          "ic": 0.00887,
+          "top10_net": -0.029051
+        },
+        {
+          "month": "202009",
+          "signal_date": "20200831",
+          "entry_date": "20200901",
+          "exit_date": "20201005",
+          "risk_on": true,
+          "n_eligible": 233,
+          "ic": 0.20178,
+          "top10_net": -0.018158
+        },
+        {
+          "month": "202010",
+          "signal_date": "20200929",
+          "entry_date": "20201005",
+          "exit_date": "20201102",
+          "risk_on": true,
+          "n_eligible": 233,
+          "ic": 0.10683,
+          "top10_net": -0.049047
+        },
+        {
+          "month": "202011",
+          "signal_date": "20201030",
+          "entry_date": "20201102",
+          "exit_date": "20201201",
+          "risk_on": true,
+          "n_eligible": 239,
+          "ic": -0.00162,
+          "top10_net": 0.095457
+        },
+        {
+          "month": "202012",
+          "signal_date": "20201130",
+          "entry_date": "20201201",
+          "exit_date": "20210104",
+          "risk_on": true,
+          "n_eligible": 229,
+          "ic": 0.37825,
+          "top10_net": 0.046495
+        },
+        {
+          "month": "202101",
+          "signal_date": "20201230",
+          "entry_date": "20210104",
+          "exit_date": "20210201",
+          "risk_on": true,
+          "n_eligible": 227,
+          "ic": 0.39984,
+          "top10_net": 0.026578
+        },
+        {
+          "month": "202102",
+          "signal_date": "20210129",
+          "entry_date": "20210201",
+          "exit_date": "20210302",
+          "risk_on": true,
+          "n_eligible": 222,
+          "ic": 0.0739,
+          "top10_net": 0.012668
+        },
+        {
+          "month": "202103",
+          "signal_date": "20210226",
+          "entry_date": "20210302",
+          "exit_date": "20210401",
+          "risk_on": true,
+          "n_eligible": 225,
+          "ic": 0.0143,
+          "top10_net": 0.033829
+        },
+        {
+          "month": "202104",
+          "signal_date": "20210331",
+          "entry_date": "20210401",
+          "exit_date": "20210503",
+          "risk_on": true,
+          "n_eligible": 225,
+          "ic": 0.14093,
+          "top10_net": 0.029599
+        },
+        {
+          "month": "202105",
+          "signal_date": "20210430",
+          "entry_date": "20210503",
+          "exit_date": "20210601",
+          "risk_on": true,
+          "n_eligible": 227,
+          "ic": 0.20577,
+          "top10_net": 0.07661
+        },
+        {
+          "month": "202106",
+          "signal_date": "20210531",
+          "entry_date": "20210601",
+          "exit_date": "20210701",
+          "risk_on": true,
+          "n_eligible": 236,
+          "ic": -0.0654,
+          "top10_net": -0.033593
+        },
+        {
+          "month": "202107",
+          "signal_date": "20210630",
+          "entry_date": "20210701",
+          "exit_date": "20210802",
+          "risk_on": true,
+          "n_eligible": 239,
+          "ic": 0.24485,
+          "top10_net": -0.012137
+        },
+        {
+          "month": "202108",
+          "signal_date": "20210730",
+          "entry_date": "20210802",
+          "exit_date": "20210901",
+          "risk_on": true,
+          "n_eligible": 229,
+          "ic": 0.26558,
+          "top10_net": -0.018453
+        },
+        {
+          "month": "202109",
+          "signal_date": "20210831",
+          "entry_date": "20210901",
+          "exit_date": "20211001",
+          "risk_on": false,
+          "n_eligible": 223,
+          "ic": 0.04036,
+          "top10_net": -0.055105
+        },
+        {
+          "month": "202110",
+          "signal_date": "20210930",
+          "entry_date": "20211001",
+          "exit_date": "20211101",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.19909,
+          "top10_net": -0.015661
+        },
+        {
+          "month": "202111",
+          "signal_date": "20211029",
+          "entry_date": "20211101",
+          "exit_date": "20211201",
+          "risk_on": false,
+          "n_eligible": 227,
+          "ic": 0.20063,
+          "top10_net": -0.149926
+        },
+        {
+          "month": "202112",
+          "signal_date": "20211130",
+          "entry_date": "20211201",
+          "exit_date": "20220103",
+          "risk_on": false,
+          "n_eligible": 223,
+          "ic": 0.08151,
+          "top10_net": 0.092627
+        },
+        {
+          "month": "202201",
+          "signal_date": "20211230",
+          "entry_date": "20220103",
+          "exit_date": "20220203",
+          "risk_on": false,
+          "n_eligible": 229,
+          "ic": 0.3719,
+          "top10_net": -0.113265
+        },
+        {
+          "month": "202202",
+          "signal_date": "20220128",
+          "entry_date": "20220203",
+          "exit_date": "20220302",
+          "risk_on": false,
+          "n_eligible": 233,
+          "ic": 0.10851,
+          "top10_net": 0.017999
+        },
+        {
+          "month": "202203",
+          "signal_date": "20220228",
+          "entry_date": "20220302",
+          "exit_date": "20220401",
+          "risk_on": false,
+          "n_eligible": 227,
+          "ic": 0.15073,
+          "top10_net": 0.028051
+        },
+        {
+          "month": "202204",
+          "signal_date": "20220331",
+          "entry_date": "20220401",
+          "exit_date": "20220502",
+          "risk_on": true,
+          "n_eligible": 227,
+          "ic": 0.18564,
+          "top10_net": -0.024343
+        },
+        {
+          "month": "202205",
+          "signal_date": "20220429",
+          "entry_date": "20220502",
+          "exit_date": "20220602",
+          "risk_on": false,
+          "n_eligible": 234,
+          "ic": 0.27232,
+          "top10_net": -0.0407
+        },
+        {
+          "month": "202206",
+          "signal_date": "20220531",
+          "entry_date": "20220602",
+          "exit_date": "20220701",
+          "risk_on": false,
+          "n_eligible": 235,
+          "ic": 0.18786,
+          "top10_net": -0.094182
+        },
+        {
+          "month": "202207",
+          "signal_date": "20220630",
+          "entry_date": "20220701",
+          "exit_date": "20220801",
+          "risk_on": false,
+          "n_eligible": 225,
+          "ic": 0.17617,
+          "top10_net": -0.029503
+        },
+        {
+          "month": "202208",
+          "signal_date": "20220729",
+          "entry_date": "20220801",
+          "exit_date": "20220901",
+          "risk_on": false,
+          "n_eligible": 220,
+          "ic": 0.21031,
+          "top10_net": -0.012868
+        },
+        {
+          "month": "202209",
+          "signal_date": "20220831",
+          "entry_date": "20220901",
+          "exit_date": "20221004",
+          "risk_on": false,
+          "n_eligible": 221,
+          "ic": 0.21077,
+          "top10_net": -0.074704
+        },
+        {
+          "month": "202210",
+          "signal_date": "20220930",
+          "entry_date": "20221004",
+          "exit_date": "20221101",
+          "risk_on": false,
+          "n_eligible": 225,
+          "ic": 0.15703,
+          "top10_net": -0.021307
+        },
+        {
+          "month": "202211",
+          "signal_date": "20221031",
+          "entry_date": "20221101",
+          "exit_date": "20221201",
+          "risk_on": false,
+          "n_eligible": 214,
+          "ic": 0.22017,
+          "top10_net": 0.044709
+        },
+        {
+          "month": "202212",
+          "signal_date": "20221130",
+          "entry_date": "20221201",
+          "exit_date": "20230102",
+          "risk_on": false,
+          "n_eligible": 222,
+          "ic": 0.4594,
+          "top10_net": 0.010886
+        }
+      ],
+      "top10_mean_monthly_gross": 9.6e-05,
+      "gross_excess_vs_random": 0.009707,
+      "top10_turnover": 0.4957,
+      "gate_pass": false
+    },
+    "dsr": {
+      "candidate": "dsr",
+      "months": 71,
+      "ic_months": 71,
+      "ic_mean": 0.14105,
+      "ic_nw_t": 9.3422,
+      "ic_pos_ratio": 0.831,
+      "top10_mean_monthly_net": -0.004371,
+      "top10_compound_net": -0.367253,
+      "null_mean_of_means": -0.016485,
+      "null_p05": -0.025502,
+      "null_p95": -0.006817,
+      "perm_p_one_sided": 0.02488,
+      "per_month": [
+        {
+          "month": "201702",
+          "signal_date": "20170131",
+          "entry_date": "20170201",
+          "exit_date": "20170302",
+          "risk_on": false,
+          "n_eligible": 234,
+          "ic": 0.32558,
+          "top10_net": 0.029728
+        },
+        {
+          "month": "201703",
+          "signal_date": "20170228",
+          "entry_date": "20170302",
+          "exit_date": "20170403",
+          "risk_on": false,
+          "n_eligible": 226,
+          "ic": 0.18631,
+          "top10_net": 0.014888
+        },
+        {
+          "month": "201704",
+          "signal_date": "20170331",
+          "entry_date": "20170403",
+          "exit_date": "20170502",
+          "risk_on": false,
+          "n_eligible": 224,
+          "ic": 0.16803,
+          "top10_net": 0.031845
+        },
+        {
+          "month": "201705",
+          "signal_date": "20170428",
+          "entry_date": "20170502",
+          "exit_date": "20170601",
+          "risk_on": false,
+          "n_eligible": 227,
+          "ic": 0.25206,
+          "top10_net": 0.070463
+        },
+        {
+          "month": "201706",
+          "signal_date": "20170531",
+          "entry_date": "20170601",
+          "exit_date": "20170703",
+          "risk_on": true,
+          "n_eligible": 234,
+          "ic": 0.36863,
+          "top10_net": -0.020657
+        },
+        {
+          "month": "201707",
+          "signal_date": "20170630",
+          "entry_date": "20170703",
+          "exit_date": "20170801",
+          "risk_on": true,
+          "n_eligible": 237,
+          "ic": 0.32769,
+          "top10_net": -0.006537
+        },
+        {
+          "month": "201708",
+          "signal_date": "20170731",
+          "entry_date": "20170801",
+          "exit_date": "20170901",
+          "risk_on": false,
+          "n_eligible": 229,
+          "ic": -0.0246,
+          "top10_net": -0.026279
+        },
+        {
+          "month": "201709",
+          "signal_date": "20170831",
+          "entry_date": "20170901",
+          "exit_date": "20171010",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": 0.28676,
+          "top10_net": -0.040641
+        },
+        {
+          "month": "201710",
+          "signal_date": "20170929",
+          "entry_date": "20171010",
+          "exit_date": "20171101",
+          "risk_on": false,
+          "n_eligible": 232,
+          "ic": 0.08546,
+          "top10_net": 0.071965
+        },
+        {
+          "month": "201711",
+          "signal_date": "20171031",
+          "entry_date": "20171101",
+          "exit_date": "20171201",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": -0.03678,
+          "top10_net": 0.036814
+        },
+        {
+          "month": "201712",
+          "signal_date": "20171130",
+          "entry_date": "20171201",
+          "exit_date": "20180102",
+          "risk_on": false,
+          "n_eligible": 232,
+          "ic": 0.12527,
+          "top10_net": 0.006962
+        },
+        {
+          "month": "201801",
+          "signal_date": "20171228",
+          "entry_date": "20180102",
+          "exit_date": "20180201",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": -0.12422,
+          "top10_net": 0.021623
+        },
+        {
+          "month": "201802",
+          "signal_date": "20180131",
+          "entry_date": "20180201",
+          "exit_date": "20180302",
+          "risk_on": true,
+          "n_eligible": 239,
+          "ic": 0.17423,
+          "top10_net": -0.066288
+        },
+        {
+          "month": "201803",
+          "signal_date": "20180228",
+          "entry_date": "20180302",
+          "exit_date": "20180402",
+          "risk_on": true,
+          "n_eligible": 234,
+          "ic": 0.15437,
+          "top10_net": 0.060638
+        },
+        {
+          "month": "201804",
+          "signal_date": "20180330",
+          "entry_date": "20180402",
+          "exit_date": "20180502",
+          "risk_on": true,
+          "n_eligible": 229,
+          "ic": 0.1105,
+          "top10_net": 0.256936
+        },
+        {
+          "month": "201805",
+          "signal_date": "20180430",
+          "entry_date": "20180502",
+          "exit_date": "20180601",
+          "risk_on": true,
+          "n_eligible": 238,
+          "ic": 0.27858,
+          "top10_net": -0.009493
+        },
+        {
+          "month": "201806",
+          "signal_date": "20180531",
+          "entry_date": "20180601",
+          "exit_date": "20180702",
+          "risk_on": true,
+          "n_eligible": 237,
+          "ic": 0.26621,
+          "top10_net": -0.044068
+        },
+        {
+          "month": "201807",
+          "signal_date": "20180629",
+          "entry_date": "20180702",
+          "exit_date": "20180801",
+          "risk_on": false,
+          "n_eligible": 236,
+          "ic": 0.07644,
+          "top10_net": -0.021095
+        },
+        {
+          "month": "201808",
+          "signal_date": "20180731",
+          "entry_date": "20180801",
+          "exit_date": "20180903",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": -0.16657,
+          "top10_net": -0.029868
+        },
+        {
+          "month": "201809",
+          "signal_date": "20180831",
+          "entry_date": "20180903",
+          "exit_date": "20181001",
+          "risk_on": false,
+          "n_eligible": 228,
+          "ic": -0.01395,
+          "top10_net": 0.02994
+        },
+        {
+          "month": "201810",
+          "signal_date": "20180928",
+          "entry_date": "20181001",
+          "exit_date": "20181101",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.38134,
+          "top10_net": -0.156259
+        },
+        {
+          "month": "201811",
+          "signal_date": "20181031",
+          "entry_date": "20181101",
+          "exit_date": "20181203",
+          "risk_on": false,
+          "n_eligible": 228,
+          "ic": 0.04319,
+          "top10_net": 0.029897
+        },
+        {
+          "month": "201812",
+          "signal_date": "20181130",
+          "entry_date": "20181203",
+          "exit_date": "20190102",
+          "risk_on": false,
+          "n_eligible": 216,
+          "ic": 0.20072,
+          "top10_net": -0.016178
+        },
+        {
+          "month": "201901",
+          "signal_date": "20181228",
+          "entry_date": "20190102",
+          "exit_date": "20190201",
+          "risk_on": false,
+          "n_eligible": 222,
+          "ic": -0.18703,
+          "top10_net": 0.029303
+        },
+        {
+          "month": "201902",
+          "signal_date": "20190131",
+          "entry_date": "20190201",
+          "exit_date": "20190304",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.4234,
+          "top10_net": -0.012326
+        },
+        {
+          "month": "201903",
+          "signal_date": "20190228",
+          "entry_date": "20190304",
+          "exit_date": "20190401",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": -0.0624,
+          "top10_net": -0.022995
+        },
+        {
+          "month": "201904",
+          "signal_date": "20190329",
+          "entry_date": "20190401",
+          "exit_date": "20190502",
+          "risk_on": true,
+          "n_eligible": 218,
+          "ic": 0.09388,
+          "top10_net": 0.014542
+        },
+        {
+          "month": "201905",
+          "signal_date": "20190430",
+          "entry_date": "20190502",
+          "exit_date": "20190603",
+          "risk_on": true,
+          "n_eligible": 224,
+          "ic": 0.01409,
+          "top10_net": -0.097414
+        },
+        {
+          "month": "201906",
+          "signal_date": "20190531",
+          "entry_date": "20190603",
+          "exit_date": "20190701",
+          "risk_on": false,
+          "n_eligible": 226,
+          "ic": 0.12275,
+          "top10_net": 0.093113
+        },
+        {
+          "month": "201907",
+          "signal_date": "20190628",
+          "entry_date": "20190701",
+          "exit_date": "20190801",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.0959,
+          "top10_net": -0.095246
+        },
+        {
+          "month": "201908",
+          "signal_date": "20190731",
+          "entry_date": "20190801",
+          "exit_date": "20190902",
+          "risk_on": false,
+          "n_eligible": 230,
+          "ic": -0.01376,
+          "top10_net": -0.063333
+        },
+        {
+          "month": "201909",
+          "signal_date": "20190830",
+          "entry_date": "20190902",
+          "exit_date": "20191001",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.24904,
+          "top10_net": 0.031451
+        },
+        {
+          "month": "201910",
+          "signal_date": "20190930",
+          "entry_date": "20191001",
+          "exit_date": "20191101",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": -0.00186,
+          "top10_net": -0.043271
+        },
+        {
+          "month": "201911",
+          "signal_date": "20191031",
+          "entry_date": "20191101",
+          "exit_date": "20191202",
+          "risk_on": false,
+          "n_eligible": 224,
+          "ic": 0.3152,
+          "top10_net": -0.012182
+        },
+        {
+          "month": "201912",
+          "signal_date": "20191129",
+          "entry_date": "20191202",
+          "exit_date": "20200102",
+          "risk_on": false,
+          "n_eligible": 224,
+          "ic": 0.11978,
+          "top10_net": 0.007724
+        },
+        {
+          "month": "202001",
+          "signal_date": "20191230",
+          "entry_date": "20200102",
+          "exit_date": "20200203",
+          "risk_on": true,
+          "n_eligible": 225,
+          "ic": 0.15767,
+          "top10_net": -0.112728
+        },
+        {
+          "month": "202002",
+          "signal_date": "20200131",
+          "entry_date": "20200203",
+          "exit_date": "20200302",
+          "risk_on": false,
+          "n_eligible": 234,
+          "ic": 0.09763,
+          "top10_net": -0.108522
+        },
+        {
+          "month": "202003",
+          "signal_date": "20200228",
+          "entry_date": "20200302",
+          "exit_date": "20200401",
+          "risk_on": false,
+          "n_eligible": 229,
+          "ic": -0.13953,
+          "top10_net": -0.126424
+        },
+        {
+          "month": "202004",
+          "signal_date": "20200331",
+          "entry_date": "20200401",
+          "exit_date": "20200504",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.16372,
+          "top10_net": 0.03991
+        },
+        {
+          "month": "202005",
+          "signal_date": "20200429",
+          "entry_date": "20200504",
+          "exit_date": "20200601",
+          "risk_on": false,
+          "n_eligible": 238,
+          "ic": 0.04258,
+          "top10_net": 0.069245
+        },
+        {
+          "month": "202006",
+          "signal_date": "20200529",
+          "entry_date": "20200601",
+          "exit_date": "20200701",
+          "risk_on": true,
+          "n_eligible": 228,
+          "ic": 0.1602,
+          "top10_net": -0.002368
+        },
+        {
+          "month": "202007",
+          "signal_date": "20200630",
+          "entry_date": "20200701",
+          "exit_date": "20200803",
+          "risk_on": true,
+          "n_eligible": 231,
+          "ic": -0.01559,
+          "top10_net": 0.08845
+        },
+        {
+          "month": "202008",
+          "signal_date": "20200731",
+          "entry_date": "20200803",
+          "exit_date": "20200901",
+          "risk_on": true,
+          "n_eligible": 233,
+          "ic": 0.07437,
+          "top10_net": 0.031195
+        },
+        {
+          "month": "202009",
+          "signal_date": "20200831",
+          "entry_date": "20200901",
+          "exit_date": "20201005",
+          "risk_on": true,
+          "n_eligible": 233,
+          "ic": 0.17117,
+          "top10_net": -0.02335
+        },
+        {
+          "month": "202010",
+          "signal_date": "20200929",
+          "entry_date": "20201005",
+          "exit_date": "20201102",
+          "risk_on": true,
+          "n_eligible": 233,
+          "ic": 0.16522,
+          "top10_net": -0.02557
+        },
+        {
+          "month": "202011",
+          "signal_date": "20201030",
+          "entry_date": "20201102",
+          "exit_date": "20201201",
+          "risk_on": true,
+          "n_eligible": 239,
+          "ic": 0.04663,
+          "top10_net": 0.080652
+        },
+        {
+          "month": "202012",
+          "signal_date": "20201130",
+          "entry_date": "20201201",
+          "exit_date": "20210104",
+          "risk_on": true,
+          "n_eligible": 229,
+          "ic": 0.22242,
+          "top10_net": 0.032503
+        },
+        {
+          "month": "202101",
+          "signal_date": "20201230",
+          "entry_date": "20210104",
+          "exit_date": "20210201",
+          "risk_on": true,
+          "n_eligible": 227,
+          "ic": 0.48345,
+          "top10_net": -0.026975
+        },
+        {
+          "month": "202102",
+          "signal_date": "20210129",
+          "entry_date": "20210201",
+          "exit_date": "20210302",
+          "risk_on": true,
+          "n_eligible": 222,
+          "ic": 0.22115,
+          "top10_net": 0.031844
+        },
+        {
+          "month": "202103",
+          "signal_date": "20210226",
+          "entry_date": "20210302",
+          "exit_date": "20210401",
+          "risk_on": true,
+          "n_eligible": 225,
+          "ic": 0.03989,
+          "top10_net": 0.031991
+        },
+        {
+          "month": "202104",
+          "signal_date": "20210331",
+          "entry_date": "20210401",
+          "exit_date": "20210503",
+          "risk_on": true,
+          "n_eligible": 225,
+          "ic": 0.08633,
+          "top10_net": -0.026044
+        },
+        {
+          "month": "202105",
+          "signal_date": "20210430",
+          "entry_date": "20210503",
+          "exit_date": "20210601",
+          "risk_on": true,
+          "n_eligible": 227,
+          "ic": 0.31058,
+          "top10_net": 0.076873
+        },
+        {
+          "month": "202106",
+          "signal_date": "20210531",
+          "entry_date": "20210601",
+          "exit_date": "20210701",
+          "risk_on": true,
+          "n_eligible": 236,
+          "ic": -0.03568,
+          "top10_net": -0.033504
+        },
+        {
+          "month": "202107",
+          "signal_date": "20210630",
+          "entry_date": "20210701",
+          "exit_date": "20210802",
+          "risk_on": true,
+          "n_eligible": 239,
+          "ic": 0.21632,
+          "top10_net": -0.015191
+        },
+        {
+          "month": "202108",
+          "signal_date": "20210730",
+          "entry_date": "20210802",
+          "exit_date": "20210901",
+          "risk_on": true,
+          "n_eligible": 229,
+          "ic": 0.23706,
+          "top10_net": 0.012039
+        },
+        {
+          "month": "202109",
+          "signal_date": "20210831",
+          "entry_date": "20210901",
+          "exit_date": "20211001",
+          "risk_on": false,
+          "n_eligible": 223,
+          "ic": 0.08514,
+          "top10_net": -0.074603
+        },
+        {
+          "month": "202110",
+          "signal_date": "20210930",
+          "entry_date": "20211001",
+          "exit_date": "20211101",
+          "risk_on": false,
+          "n_eligible": 231,
+          "ic": 0.09504,
+          "top10_net": -0.047781
+        },
+        {
+          "month": "202111",
+          "signal_date": "20211029",
+          "entry_date": "20211101",
+          "exit_date": "20211201",
+          "risk_on": false,
+          "n_eligible": 227,
+          "ic": 0.13008,
+          "top10_net": -0.15541
+        },
+        {
+          "month": "202112",
+          "signal_date": "20211130",
+          "entry_date": "20211201",
+          "exit_date": "20220103",
+          "risk_on": false,
+          "n_eligible": 223,
+          "ic": 0.09983,
+          "top10_net": 0.071045
+        },
+        {
+          "month": "202201",
+          "signal_date": "20211230",
+          "entry_date": "20220103",
+          "exit_date": "20220203",
+          "risk_on": false,
+          "n_eligible": 229,
+          "ic": 0.32442,
+          "top10_net": -0.0784
+        },
+        {
+          "month": "202202",
+          "signal_date": "20220128",
+          "entry_date": "20220203",
+          "exit_date": "20220302",
+          "risk_on": false,
+          "n_eligible": 233,
+          "ic": 0.04506,
+          "top10_net": 0.028325
+        },
+        {
+          "month": "202203",
+          "signal_date": "20220228",
+          "entry_date": "20220302",
+          "exit_date": "20220401",
+          "risk_on": false,
+          "n_eligible": 227,
+          "ic": 0.07922,
+          "top10_net": -0.018345
+        },
+        {
+          "month": "202204",
+          "signal_date": "20220331",
+          "entry_date": "20220401",
+          "exit_date": "20220502",
+          "risk_on": true,
+          "n_eligible": 227,
+          "ic": 0.3081,
+          "top10_net": -0.014413
+        },
+        {
+          "month": "202205",
+          "signal_date": "20220429",
+          "entry_date": "20220502",
+          "exit_date": "20220602",
+          "risk_on": false,
+          "n_eligible": 234,
+          "ic": 0.17239,
+          "top10_net": -0.002941
+        },
+        {
+          "month": "202206",
+          "signal_date": "20220531",
+          "entry_date": "20220602",
+          "exit_date": "20220701",
+          "risk_on": false,
+          "n_eligible": 235,
+          "ic": 0.2578,
+          "top10_net": -0.067697
+        },
+        {
+          "month": "202207",
+          "signal_date": "20220630",
+          "entry_date": "20220701",
+          "exit_date": "20220801",
+          "risk_on": false,
+          "n_eligible": 225,
+          "ic": 0.02893,
+          "top10_net": -0.052906
+        },
+        {
+          "month": "202208",
+          "signal_date": "20220729",
+          "entry_date": "20220801",
+          "exit_date": "20220901",
+          "risk_on": false,
+          "n_eligible": 220,
+          "ic": 0.22392,
+          "top10_net": -0.004675
+        },
+        {
+          "month": "202209",
+          "signal_date": "20220831",
+          "entry_date": "20220901",
+          "exit_date": "20221004",
+          "risk_on": false,
+          "n_eligible": 221,
+          "ic": 0.21735,
+          "top10_net": -0.038903
+        },
+        {
+          "month": "202210",
+          "signal_date": "20220930",
+          "entry_date": "20221004",
+          "exit_date": "20221101",
+          "risk_on": false,
+          "n_eligible": 225,
+          "ic": 0.11666,
+          "top10_net": -0.015634
+        },
+        {
+          "month": "202211",
+          "signal_date": "20221031",
+          "entry_date": "20221101",
+          "exit_date": "20221201",
+          "risk_on": false,
+          "n_eligible": 214,
+          "ic": 0.1802,
+          "top10_net": 0.095747
+        },
+        {
+          "month": "202212",
+          "signal_date": "20221130",
+          "entry_date": "20221201",
+          "exit_date": "20230102",
+          "risk_on": false,
+          "n_eligible": 222,
+          "ic": 0.33035,
+          "top10_net": 0.018534
+        }
+      ],
+      "top10_mean_monthly_gross": 0.001924,
+      "gross_excess_vs_random": 0.011535,
+      "top10_turnover": 0.5214,
+      "gate_pass": false
+    }
+  }
+}
