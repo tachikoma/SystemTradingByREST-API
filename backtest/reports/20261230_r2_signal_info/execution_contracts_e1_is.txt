@@ -1,0 +1,24 @@
+2026-12-30T18:47:03+0900 INFO [backtest.run_backtest] 캐시에서 가격 데이터 로드 중...
+2026-12-30T18:47:04+0900 INFO [backtest.run_backtest] 캐시 로드 완료: 2962 종목
+IS months=201702~202212 n=71 lookup=108570
+e1 lvol  cum=-0.2809 cagr=-0.0542 mdd=-0.4806 sharpe=-0.180 gross_exc=0.00911 net_exc=0.01230 p=0.04975 turn=0.501 trades=702 cost=0.2233 forced=0.180 PASS=False
+e1 dsr   cum=-0.1829 cagr=-0.0336 mdd=-0.5361 sharpe=-0.044 gross_exc=0.01127 net_exc=0.01446 p=0.01990 turn=0.551 trades=740 cost=0.2456 forced=0.182 PASS=False
+saved: backtest/reports/20261230_r2_signal_info/execution_contracts_is.json
+       69.87 real        69.13 user         0.47 sys
+          2253619200  maximum resident set size
+                   0  average shared memory size
+                   0  average unshared data size
+                   0  average unshared stack size
+              176155  page reclaims
+                 160  page faults
+                   0  swaps
+                   0  block input operations
+                   0  block output operations
+                   0  messages sent
+                   0  messages received
+                   0  signals received
+                   0  voluntary context switches
+                4747  involuntary context switches
+       1062238102795  instructions retired
+        224387598101  cycles elapsed
+          2228570272  peak memory footprint
