@@ -54,6 +54,9 @@ def _select_target(
 ) -> list[str]:
     """계약별 목표 종목(최대 TOP_N) 선정."""
     if rng is not None:
+        if contract == 'e1':
+            # E1 무작위 대조군: 전체 순위 정렬 없이 적격군에서 상위10 직접 추출
+            return [str(c) for c in rng.choice(eligible['code'].to_numpy(), size=TOP_N, replace=False)]
         scores = rng.random(len(eligible))
     else:
         scores = eligible[candidate].to_numpy(dtype=float)

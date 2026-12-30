@@ -1,0 +1,54 @@
+{
+  "phase": "structure",
+  "start_month": "201602",
+  "end_month": "202212",
+  "u1_min_adv20": 100000000.0,
+  "u2_enter_rank": 250,
+  "u2_exit_rank": 400,
+  "metrics": {
+    "u0": {
+      "months": 71,
+      "size_mean": 229.06,
+      "eligible_mean": 229.06,
+      "turnover_mean": 0.3611,
+      "ew_gross_monthly": -0.009611,
+      "ew_net_monthly": -0.015833,
+      "ew_net_std": 0.073877,
+      "stock_net_p01": -0.385698,
+      "stock_net_below_m20": 0.1203,
+      "stock_net_neg_ratio": 0.603,
+      "risk_on_mean": -0.009495,
+      "risk_off_mean": -0.019495
+    },
+    "u1": {
+      "months": 71,
+      "size_mean": 1846.34,
+      "eligible_mean": 1761.44,
+      "turnover_mean": 0.034,
+      "ew_gross_monthly": 0.007454,
+      "ew_net_monthly": 0.001124,
+      "ew_net_std": 0.070393,
+      "stock_net_p01": -0.320524,
+      "stock_net_below_m20": 0.0632,
+      "stock_net_neg_ratio": 0.5556,
+      "risk_on_mean": 0.010348,
+      "risk_off_mean": -0.004205,
+      "structural_gate_pass": true
+    },
+    "u2": {
+      "months": 71,
+      "size_mean": 250.0,
+      "eligible_mean": 234.93,
+      "turnover_mean": 0.1312,
+      "ew_gross_monthly": -0.008278,
+      "ew_net_monthly": -0.014508,
+      "ew_net_std": 0.067064,
+      "stock_net_p01": -0.37448,
+      "stock_net_below_m20": 0.0957,
+      "stock_net_neg_ratio": 0.5906,
+      "risk_on_mean": -0.010766,
+      "risk_off_mean": -0.01667,
+      "structural_gate_pass": true
+    }
+  }
+}
