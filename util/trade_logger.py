@@ -83,8 +83,13 @@ def log_trade(
     profit_rate: float = 0.0,
     sell_reason: str = "",
     order_no: str = "",
-) -> None:
+) -> bool:
     """매매 한 건을 CSV에 추가로 기록한다.
+
+    Returns:
+        bool: CSV 기록 성공 여부. 실거래 호출부는 반환값을 사용하지 않으며
+            기존 동작(기록 실패 시 예외를 흘려보내지 않음)은 유지된다.
+            Shadow 모드는 이 값으로 중복 방지 키 확정 여부를 판단한다.
 
     Args:
         mode: 'mock' 또는 'real'
@@ -119,17 +124,19 @@ def log_trade(
         "order_no": order_no,
     }
 
-    csv_path = _get_csv_path()
     try:
+        csv_path = _get_csv_path()
         with _lock:
             _ensure_header(csv_path)
             with open(csv_path, "a", newline="", encoding="utf-8-sig") as f:
                 writer = csv.DictWriter(f, fieldnames=_CSV_FIELDNAMES)
                 writer.writerow(row)
         logger.debug("매매 이력 기록 완료: action=%s code=%s order_no=%s", action, code, order_no)
+        return True
     except Exception as e:
         # 기록 실패는 매매 흐름에 영향을 주지 않도록 경고만 출력
         logger.warning("매매 이력 CSV 기록 실패 (무시): %s", e)
+        return False
 
 
 def load_shadow_keys(day: str) -> set[tuple[str, str]]:

@@ -1,38 +1,16 @@
 """섀도우 모드 테스트: SHADOW_MODE=1이면 send_order가 절대 호출되지 않아야 한다.
 
-이 환경에는 numpy/pandas 휠이 없으므로, RSIStrategy가 사용하는
-최소 API(isfinite/isnan/isinf)만 스텁으로 제공하고 pandas는 빈 모듈로 대체한다.
-테스트 대상인 섀도우 분기 로직에는 수치 연산이 포함되지 않으므로 유효하다.
+프로젝트 의존성(numpy/pandas)을 그대로 사용하며 sys.modules 스텁을 주입하지 않는다.
+다른 테스트 모듈의 import 환경에 영향을 주지 않아야 한다.
 """
 
-import math
 import os
 import sys
 import pathlib
-import types
 
 import pytest
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-
-# --- 최소 스텁 (RSIStrategy import 전에 등록) ---
-_np_stub = types.ModuleType("numpy")
-_np_stub.nan = float("nan")
-_np_stub.inf = float("inf")
-
-
-def _to_float(x):
-    try:
-        return float(x)
-    except Exception:
-        return None
-
-
-_np_stub.isnan = lambda x: (_to_float(x) is not None and math.isnan(_to_float(x)))  # noqa: E731
-_np_stub.isinf = lambda x: (_to_float(x) is not None and math.isinf(_to_float(x)))  # noqa: E731
-_np_stub.isfinite = lambda x: (_to_float(x) is not None and math.isfinite(_to_float(x)))  # noqa: E731
-sys.modules.setdefault("numpy", _np_stub)
-sys.modules.setdefault("pandas", types.ModuleType("pandas"))
 
 from strategy.RSIStrategy import RSIStrategy  # noqa: E402
 from util import trade_logger  # noqa: E402
@@ -95,7 +73,6 @@ def make_shadow_strategy(**overrides):
     s = RSIStrategy.__new__(RSIStrategy)
     s.kiwoom = FakeKiwoom()
     s.shadow_mode = True
-    s._shadow_startup_lock = True
     s.shadow_budget_basis = 10_000_000
     s.pause_new_buys = False
     s.universe_map = {}
@@ -454,7 +431,7 @@ def test_shadow_runtime_protection_cannot_be_disabled(monkeypatch):
 def test_non_shadow_buy_path_unchanged(monkeypatch):
     """비Shadow 경로는 기존과 동일하게 실주문을 전송하고 예수금을 차감한다."""
     s = make_shadow_strategy(
-        shadow_mode=False, _shadow_startup_lock=False,
+        shadow_mode=False,
         shadow_budget_basis=None, deposit=10_000_000,
     )
     _setup_valid_buy_signal(s, monkeypatch, bid=70_000)
@@ -476,4 +453,131 @@ def test_non_shadow_buy_path_unchanged(monkeypatch):
     import math
 
     assert s.deposit == 10_000_000 - math.floor(70_000 * 11 * s.BUY_FEE_RATE)
+
+
+def test_log_trade_returns_success_flag(monkeypatch, tmp_path):
+    """CSV 기록 성공/실패를 호출자가 bool로 확인할 수 있다."""
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    ok = trade_logger.log_trade(
+        mode="real", action="BUY", code="005930", name="테스트종목",
+        price=70000, quantity=1, order_no="SHADOW",
+    )
+    assert ok is True
+    assert (tmp_path / "trade_history.csv").exists()
+
+    def _broken_path():
+        raise OSError("disk full")
+
+    monkeypatch.setattr(trade_logger, "_get_csv_path", _broken_path)
+    assert trade_logger.log_trade(
+        mode="real", action="BUY", code="000660", name="실패종목",
+        price=100000, quantity=1, order_no="SHADOW",
+    ) is False
+
+
+def test_shadow_buy_retries_after_csv_failure_then_dedupes(monkeypatch, tmp_path):
+    """CSV 실패 시 키를 확정하지 않고, 성공 후에만 1회 기록/중복 억제한다."""
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    s = make_shadow_strategy(deposit=0, shadow_budget_basis=10_000_000)
+    _setup_valid_buy_signal(s, monkeypatch, bid=70_000)
+
+    real_log_trade = trade_logger.log_trade
+    calls = {"n": 0}
+
+    def _flaky_log_trade(**kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return False
+        return real_log_trade(**kw)
+
+    monkeypatch.setattr(trade_logger, "log_trade", _flaky_log_trade)
+
+    assert s.check_buy_signal_and_order("005930") is False
+    assert calls["n"] == 1
+    assert not (tmp_path / "trade_history.csv").exists()
+    assert s._shadow_is_recorded("005930", "BUY") is False
+    assert s.sent_messages == []
+
+    assert s.check_buy_signal_and_order("005930") is True
+    assert calls["n"] == 2
+    assert s._shadow_is_recorded("005930", "BUY") is True
+    assert len(s.sent_messages) == 1
+    rows = (tmp_path / "trade_history.csv").read_text(encoding="utf-8-sig").strip().splitlines()
+    assert len(rows) == 2  # 헤더 + 1행
+
+    # 성공 이후에는 중복 억제
+    assert s.check_buy_signal_and_order("005930") is True
+    assert calls["n"] == 2
+    assert len(s.sent_messages) == 1
+    assert len((tmp_path / "trade_history.csv").read_text(encoding="utf-8-sig").strip().splitlines()) == 2
+
+
+def test_shadow_notification_failure_keeps_csv_record(monkeypatch, tmp_path):
+    """알림 전송이 실패해도 CSV 기록과 중복 억제 키는 유지된다."""
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    s = make_shadow_strategy(deposit=0, shadow_budget_basis=10_000_000)
+    _setup_valid_buy_signal(s, monkeypatch, bid=70_000)
+
+    def _fail_notify(msg):
+        raise RuntimeError("telegram down")
+
+    s._queue_or_send = _fail_notify
+
+    assert s.check_buy_signal_and_order("005930") is True
+    rows = (tmp_path / "trade_history.csv").read_text(encoding="utf-8-sig").strip().splitlines()
+    assert len(rows) == 2
+    assert rows[1].endswith(",SHADOW")
+    assert s._shadow_is_recorded("005930", "BUY") is True
+
+
+def test_shadow_sell_retries_after_csv_failure(monkeypatch, tmp_path):
+    """매도 Shadow도 CSV 성공 후에만 키를 확정한다."""
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    s = make_shadow_strategy()
+    s.kiwoom.balance = {"005930": {"보유수량": 10, "매매가능수량": 10, "매입가": 70000}}
+    s.kiwoom.universe_realtime_transaction_info = {
+        "005930": {"(최우선)매도호가": 71000, "현재가": 71000}
+    }
+    real_log_trade = trade_logger.log_trade
+    calls = {"n": 0}
+
+    def _flaky_log_trade(**kw):
+        calls["n"] += 1
+        return False if calls["n"] == 1 else real_log_trade(**kw)
+
+    monkeypatch.setattr(trade_logger, "log_trade", _flaky_log_trade)
+
+    s.order_sell("005930", sell_reason="TEST")
+    assert calls["n"] == 1
+    assert not (tmp_path / "trade_history.csv").exists()
+    assert s._shadow_is_recorded("005930", "SELL") is False
+    assert s.sent_messages == []
+
+    s.order_sell("005930", sell_reason="TEST")
+    assert calls["n"] == 2
+    assert s._shadow_is_recorded("005930", "SELL") is True
+    assert len(s.sent_messages) == 1
+
+    s.order_sell("005930", sell_reason="TEST")
+    assert calls["n"] == 2
+    assert len((tmp_path / "trade_history.csv").read_text(encoding="utf-8-sig").strip().splitlines()) == 2
+
+
+def test_shadow_concurrent_calls_record_once(monkeypatch, tmp_path):
+    """동시 호출에서도 CSV는 1행만 기록된다."""
+    import threading
+
+    monkeypatch.setenv("LOG_DIR", str(tmp_path))
+    s = make_shadow_strategy(deposit=0, shadow_budget_basis=10_000_000)
+    _setup_valid_buy_signal(s, monkeypatch, bid=70_000)
+
+    threads = [threading.Thread(target=s.check_buy_signal_and_order, args=("005930",)) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    rows = (tmp_path / "trade_history.csv").read_text(encoding="utf-8-sig").strip().splitlines()
+    assert len(rows) == 2
+    assert len(s.sent_messages) == 1
 
